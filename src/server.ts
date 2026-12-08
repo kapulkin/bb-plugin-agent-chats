@@ -28,6 +28,11 @@ type ChatViewMethod =
   | "chat_edit"
   | "chat_fork"
   | "chat_new"
+  | "chat_models"
+  | "chat_quota"
+  | "chat_earlier"
+  | "chat_permissions"
+  | "chat_set_permissions"
   | "chat_answer";
 
 /**
@@ -253,6 +258,11 @@ export default async function plugin(bb: BbPluginApi) {
     chat_edit: (input) => onHost("chat_edit", input),
     chat_fork: (input) => onHost("chat_fork", input),
     chat_answer: (input) => onHost("chat_answer", input),
+    chat_models: (input) => onHost("chat_models", input),
+    chat_quota: (input) => onHost("chat_quota", input),
+    chat_earlier: (input) => onHost("chat_earlier", input),
+    chat_permissions: (input) => onHost("chat_permissions", input),
+    chat_set_permissions: (input) => onHost("chat_set_permissions", input),
     chat_new: async (input) => {
       const created = await onHost("chat_new", input);
       bb.log.info(`started ${input.client} chat ${created.id} in ${input.cwd}`);

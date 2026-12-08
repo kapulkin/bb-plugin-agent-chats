@@ -149,15 +149,32 @@ export function useChats() {
 export function useChatTitle(client: ChatClient, id: string | null): string | null {
   const rpc = useRpc<typeof rpcContract>();
   const [title, setTitle] = useState<string | null>(null);
-  useEffect(() => {
+  const fetchTitle = useCallback(() => {
     if (id === null) return;
     rpc.call("chats_list", null).then(
       (listing) => {
         const chat = listing.projects.flatMap((project) => project.chats).find((c) => c.client === client && c.id === id);
-        setTitle(chat?.title ?? null);
+        // A chat not listed yet (a new one) keeps the title it has.
+        if (chat !== undefined) setTitle(chat.title);
       },
-      () => setTitle(null),
+      () => undefined,
     );
   }, [rpc, client, id]);
+  useEffect(() => {
+    setTitle(null);
+    fetchTitle();
+  }, [fetchTitle]);
+  // Follow the listing: a new chat is listed, and renamed, after its view opened.
+  useRealtime(CHATS_CHANGED, (payload) => {
+    if (id === null) return;
+    const delta = chatsDeltaSchema.safeParse(payload);
+    if (!delta.success) return;
+    if (delta.data.reload) {
+      fetchTitle();
+      return;
+    }
+    const row = delta.data.chats.upsert.find((chat) => chat.client === client && chat.id === id);
+    if (row !== undefined) setTitle(row.title);
+  });
   return title;
 }

@@ -41,13 +41,13 @@ const listing: ListResult = {
 
 afterEach(cleanup);
 
-function render(options: { subPath?: string; openTerminal?: boolean; threadId?: string } = {}) {
+function render(options: { subPath?: string; openTerminal?: boolean; threadId?: string; listing?: ListResult } = {}) {
   localStorage.clear();
   return renderSlot(app.navPanels[0]!, { subPath: options.subPath ?? "" }, {
     context: { projectId: null, threadId: options.threadId ?? null },
     openTerminal: () => options.openTerminal ?? true,
     rpc: {
-      chats_list: () => ({ ...listing, version: "v1" }),
+      chats_list: () => ({ ...(options.listing ?? listing), version: "v1" }),
       chat_open: (input: unknown) =>
         (input as { via?: string }).via === "bb"
           ? { message: "Opened in a bb terminal", terminalId: "term_1", inThread: false }
@@ -371,6 +371,53 @@ describe("agent chats page", () => {
     expect(clientGroupsByActivity([chat("claude", 5), chat("codex", 9), chat("claude", 1)]).map((g) => g.client)).toEqual(["codex", "claude"]);
     expect(clientGroupsByActivity([chat("claude", 10), chat("codex", 9)]).map((g) => g.client)).toEqual(["claude", "codex"]);
     expect(clientGroupsByActivity([chat("codex", 3)]).map((g) => g.client)).toEqual(["codex"]);
+  });
+});
+
+describe("activity", () => {
+  // The fork runs, the side chat waits on the user, and the Codex chat runs.
+  const active: ListResult = {
+    ...listing,
+    projects: listing.projects.map((project) => ({
+      ...project,
+      chats: project.chats.map((chat) =>
+        chat.title === "Claude fork" || chat.title === "Codex chat"
+          ? { ...chat, activity: "running" as const }
+          : chat.title === "btw: Side question"
+            ? { ...chat, activity: "waiting" as const }
+            : chat,
+      ),
+    })),
+  };
+  const row = (slot: ReturnType<typeof render>, title: string) => slot.getByText(title).closest("[data-chat-row]") as HTMLElement;
+
+  it("marks running and waiting chats, and counts them on folded folders", async () => {
+    const slot = render({ listing: active });
+    const project = (await slot.findByText("repo")).closest("button")!;
+    expect(within(project).getByLabelText("2 running, 1 waiting for you")).toBeTruthy();
+    expect(within(slot.getByText("other").closest("button")!).queryByLabelText(/running|waiting/)).toBeNull();
+    fireEvent.click(project);
+    // An open folder shows no count; its rows show their own activity.
+    expect(within(project).queryByLabelText(/running/)).toBeNull();
+    expect(within(row(slot, "Codex chat")).getByLabelText("Running")).toBeTruthy();
+    expect(within(row(slot, "Claude chat")).queryByLabelText("Running")).toBeNull();
+    // The folded forks and side chats below "Claude chat".
+    expect(within(row(slot, "Claude chat")).getByLabelText("1 running, 1 waiting for you")).toBeTruthy();
+    fireEvent.click(slot.getByLabelText("Show 1 fork and 1 side chat"));
+    expect(within(row(slot, "Claude fork")).getByLabelText("Running")).toBeTruthy();
+    expect(within(slot.getByText("Side chats").closest("button")!).getByLabelText("1 waiting for you")).toBeTruthy();
+    fireEvent.click(slot.getByText("Side chats"));
+    expect(within(row(slot, "btw: Side question")).getByLabelText("Waiting for you")).toBeTruthy();
+    // A folded client folder counts its chats.
+    const codex = slot.getByText("Codex").closest("button")!;
+    fireEvent.click(codex);
+    expect(within(codex).getByLabelText("1 running")).toBeTruthy();
+  });
+
+  it("counts activity", async () => {
+    const { activityCounts } = await import("./app/chat-tree");
+    expect(activityCounts(active.projects.flatMap((project) => project.chats))).toEqual({ running: 2, waiting: 1 });
+    expect(activityCounts(listing.projects[1]!.chats)).toEqual({ running: 0, waiting: 0 });
   });
 });
 

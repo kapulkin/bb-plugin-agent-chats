@@ -1,15 +1,12 @@
 // The chat view: a Claude Code or Codex conversation drawn with bb's building
-// blocks, where the user sends messages, edits a message in place, forks a
-// branch, and answers approvals. The host drives the session; this view keeps
-// a copy of its state current from numbered `chat-events`.
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+// blocks, where the user sends messages (with files, on a picked model),
+// edits a message in place, forks a branch, and answers approvals. The host
+// drives the session; this view keeps a copy of its state current from
+// numbered `chat-events`. How each entry reads is in chat-items.tsx.
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Markdown,
-  UrlLink,
-  experimental_Diff as Diff,
   experimental_ProviderIcon as ProviderIcon,
   experimental_SourceCode as SourceCode,
-  experimental_VoiceInputTextarea as VoiceInputTextarea,
   experimental_useProviders,
   useBbNavigate,
   useRealtime,
@@ -19,41 +16,45 @@ import {
 import {
   CHAT_EVENTS,
   chatEventSchema,
+  type Attachment,
   type ChatClient,
   type ChatEvent,
-  type ChatItem,
   type ChatState,
   type EditPreview,
 } from "../shared/contract";
 import type { rpcContract } from "../server";
 import { Button } from "@/components/ui/button";
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { Icon } from "@/components/ui/icon";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { cn } from "@/lib/utils";
 import { IconAction } from "./icon-action";
 import { errorMessage } from "../shared/text";
 import { resolveFileLink } from "./file-links";
+import {
+  AgentItem,
+  AssistantItem,
+  chatRows,
+  codePath,
+  codeText,
+  DateRow,
+  ThinkingItem,
+  TookRow,
+  ToolItem,
+  UserItem,
+  WorkItem,
+} from "./chat-items";
+import { choiceToSend, Composer, useChatModels, type ModelChoice } from "./composer";
+import { QuotaRings, useQuota } from "./quota";
+import { PermissionItems, usePermissions } from "./permissions";
+import { AskedItem, NextStepItem, QuestionsCard } from "./questions";
+import { useRowWindow, WindowedRows, WINDOW_MIN_ROWS, type WindowRow } from "./virtual-rows";
+import type { ChatRow } from "./chat-items";
+import type { ChatItem } from "../shared/contract";
+
+export { codePath, codeText } from "./chat-items";
 
 const PROVIDER_ID: Record<ChatClient, string> = { claude: "claude-code", codex: "codex" };
 const CLIENT_LABEL: Record<ChatClient, string> = { claude: "Claude Code", codex: "Codex" };
-
-/**
- * Text for bb's code viewer. It counts lines in two places and fails with
- * "Line doesnt exist" when they disagree, which happens on a lone CR or the
- * Unicode line separators, so every line break becomes LF.
- */
-export function codeText(value: string): string {
-  return value.replace(/\r\n?|[\u2028\u2029\u0085]/g, "\n");
-}
-
-/**
- * A distinct file name per block: bb's code viewer shares rendered results
- * between viewers of the same file, so equal names mixed different contents.
- */
-export function codePath(owner: string, name: string): string {
-  return `${owner.replace(/[^A-Za-z0-9_-]/g, "_")}/${name}`;
-}
 
 /**
  * Apply one event on top of `state`: `state` itself for an event it already
@@ -64,6 +65,10 @@ export function applyChatEvent(state: ChatState, event: ChatEvent): ChatState | 
   if (event.seq <= state.seq) return state;
   if (event.seq !== state.seq + 1) return null;
   let items = state.items;
+  if (event.cutFrom !== undefined) {
+    const cut = items.findIndex((item) => item.id === event.cutFrom);
+    if (cut !== -1) items = items.slice(0, cut);
+  }
   if (event.upsert) {
     items = [...items];
     for (const item of event.upsert) {
@@ -80,116 +85,6 @@ export function applyChatEvent(state: ChatState, event: ChatEvent): ChatState | 
     requests: event.requests ?? state.requests,
     seq: event.seq,
   };
-}
-
-/** A tool call: one readable line, expanding to its links, output, and diffs. */
-function ToolItem({ item }: { item: ChatItem }) {
-  const tool = item.tool!;
-  const failed = tool.status === "failed" || tool.status === "declined";
-  return (
-    <details className="group/tool text-sm">
-      <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md px-1 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground">
-        <Icon name={tool.icon} fallback="Toolbox" className="size-3.5 shrink-0" />
-        <span className="min-w-0 flex-1 truncate" title={tool.summary}>
-          {tool.summary}
-        </span>
-        {failed ? <Icon name="AlertCircle" className="size-3.5 shrink-0 text-destructive" aria-label={tool.status ?? undefined} /> : null}
-        {tool.status === "inProgress" || tool.status === "running" ? (
-          <span className="shrink-0 text-xs">running…</span>
-        ) : null}
-      </summary>
-      <div className="ml-5 mt-1 space-y-2 border-l border-border pl-3">
-        {tool.links.length > 0 ? (
-          <ul className="space-y-0.5">
-            {tool.links.slice(0, 10).map((link) => (
-              <li key={link.url} className="flex min-w-0 items-center gap-1.5">
-                <Icon name="ExternalLink" className="size-3 shrink-0 text-muted-foreground" />
-                <UrlLink href={link.url} className="truncate">
-                  {link.title}
-                </UrlLink>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        {item.patches?.map((patch) => (
-          <Diff key={patch.path} patch={codeText(patch.diff)} path={patch.path} />
-        ))}
-        {tool.output === null || tool.output.trim() === "" ? null : (
-          <SourceCode content={codeText(tool.output)} path={codePath(item.id, "output.txt")} overflow="wrap" />
-        )}
-        <details>
-          <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">Raw input · {tool.name}</summary>
-          <SourceCode content={codeText(tool.input)} path={codePath(item.id, "input.json")} overflow="wrap" />
-        </details>
-      </div>
-    </details>
-  );
-}
-
-/** What an in-place edit does for each client, shown in the Edit button's tooltip. */
-const EDIT_HINT: Record<ChatClient, string> = {
-  claude: "Rewrite the chat from this message: later messages are replaced, and file changes made after it are undone.",
-  codex: "Rewrite the chat from this message: later messages are replaced. Codex does not undo file changes.",
-};
-const FORK_HINT = "Start a new chat with the conversation up to this message. This chat stays unchanged.";
-
-/** Sizes of a message's Edit and Fork buttons; their hints are long, so the tooltip is narrower. */
-const MESSAGE_ACTION = { className: "size-6", iconClassName: "size-3.5", tooltipClassName: "max-w-64" };
-
-function UserItem({
-  item,
-  client,
-  busy,
-  onEdit,
-  onFork,
-}: {
-  item: ChatItem;
-  client: ChatClient;
-  busy: boolean;
-  onEdit: (text: string) => Promise<void>;
-  onFork: () => void;
-}) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(item.text ?? "");
-  if (editing) {
-    return (
-      <div className="ml-8 space-y-2 rounded-lg border border-border bg-card p-2">
-        <VoiceInputTextarea
-          value={draft}
-          onValueChange={setDraft}
-          aria-label="Edited message"
-          className="min-h-20 w-full resize-y bg-transparent text-sm outline-none"
-        />
-        <div className="flex justify-end gap-2">
-          <Button variant="ghost" size="sm" onClick={() => setEditing(false)}>
-            Cancel
-          </Button>
-          <Button
-            size="sm"
-            disabled={busy || draft.trim() === ""}
-            onClick={() => {
-              void onEdit(draft.trim()).then(() => setEditing(false));
-            }}
-          >
-            Save and resend
-          </Button>
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div className="group/msg ml-8 flex items-start justify-end gap-1">
-      {item.editable ? (
-        <span className="mt-1 hidden shrink-0 gap-0.5 group-hover/msg:flex">
-          <IconAction icon="Edit" label="Edit message" hint={EDIT_HINT[client]} disabled={busy} {...MESSAGE_ACTION} onClick={() => setEditing(true)} />
-          <IconAction icon="Fork" label="Fork from here" hint={FORK_HINT} disabled={busy} {...MESSAGE_ACTION} onClick={onFork} />
-        </span>
-      ) : null}
-      <div className="min-w-0 rounded-lg bg-accent px-3 py-2 text-sm">
-        <Markdown content={item.text ?? ""} />
-      </div>
-    </div>
-  );
 }
 
 /** Confirmation shown before an edit rewinds files or starts a new chat. */
@@ -221,6 +116,69 @@ function EditConfirm({ preview, onConfirm, onCancel }: { preview: EditPreview; o
   );
 }
 
+const NO_ITEMS: ChatItem[] = [];
+
+/** Entries asked for per page of earlier history, and most in one request. */
+const EARLIER_PAGE = 60;
+const EARLIER_MAX = 500;
+
+/** A row's height before it is measured, by what it shows. */
+function estimateRow(row: ChatRow): number {
+  switch (row.kind) {
+    case "date":
+      return 20;
+    case "took":
+      return 16;
+    case "work":
+      return 32;
+    default:
+      switch (row.item.kind) {
+        case "user":
+          return 64;
+        case "assistant":
+          return 160;
+        case "notice":
+          return 20;
+        case "nextStep":
+          return 72;
+        case "asked":
+          return 140;
+        default:
+          return 32;
+      }
+  }
+}
+
+/** The user's messages, newest last, to jump to one. */
+function PromptList({ prompts, onPick, onClose }: { prompts: { id: string; text: string; at?: number }[]; onPick: (id: string) => void; onClose: () => void }) {
+  return (
+    <div
+      role="menu"
+      aria-label="Your messages"
+      className="max-h-72 shrink-0 overflow-y-auto rounded-md border border-border bg-card p-1"
+      onKeyDown={(event) => {
+        if (event.key === "Escape") onClose();
+      }}
+    >
+      {prompts.length === 0 ? <p className="px-2 py-1 text-xs text-muted-foreground">No messages yet</p> : null}
+      {prompts.map((prompt) => (
+        <button
+          key={prompt.id}
+          type="button"
+          role="menuitem"
+          className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-sm hover:bg-accent"
+          onClick={() => onPick(prompt.id)}
+        >
+          <span className="min-w-0 flex-1 truncate">{prompt.text.split("\n").find((line) => line.trim() !== "") ?? prompt.text}</span>
+          {prompt.at === undefined ? null : (
+            <span className="shrink-0 text-xs text-muted-foreground">{new Date(prompt.at).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })}</span>
+          )}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function ChatView({
   client,
   id,
@@ -241,22 +199,35 @@ export function ChatView({
   const [state, setState] = useState<ChatState | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [choice, setChoice] = useState<ModelChoice>({});
+  const models = useChatModels(client, id);
+  // The plan's usage limits, read when the header menu opens.
+  const { quota, load: loadQuota } = useQuota(client);
   const [voiceActive, setVoiceActive] = useState(false);
   const [pendingEdit, setPendingEdit] = useState<{ messageId: string; text: string; preview: EditPreview } | null>(null);
   const [acting, setActing] = useState(false);
+  const [promptsOpen, setPromptsOpen] = useState(false);
   const stateRef = useRef<ChatState | null>(null);
   stateRef.current = state;
   const scroller = useRef<HTMLDivElement | null>(null);
   // Header context menu (right-click, or long press on touch): copy the chat name.
-  const [copied, setCopied] = useState(false);
+  // A short note in the header after a menu action ("Copied", the new permission mode).
+  const [headerNote, setHeaderNote] = useState<string | null>(null);
+  const noteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showNote = useCallback((note: string) => {
+    setHeaderNote(note);
+    if (noteTimer.current !== null) clearTimeout(noteTimer.current);
+    noteTimer.current = setTimeout(() => setHeaderNote(null), 3000);
+  }, []);
+  useEffect(() => () => {
+    if (noteTimer.current !== null) clearTimeout(noteTimer.current);
+  }, []);
   const copyName = async () => {
-    if (await copyToClipboard({ text: title })) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } else {
-      setFailure("Could not copy the chat name");
-    }
+    if (await copyToClipboard({ text: title })) showNote("Copied");
+    else setFailure("Could not copy the chat name");
   };
+  const { permissions, load: loadPermissions, set: setPermissionMode } = usePermissions(client, id, showNote, setFailure);
 
   // Only the latest load applies; events that arrive before it answers wait
   // in `buffered` and apply on top of it.
@@ -316,6 +287,11 @@ export function ChatView({
   useRealtime(CHAT_EVENTS, (payload) => {
     const event = chatEventSchema.safeParse(payload);
     if (!event.success || event.data.client !== client || event.data.id !== id) return;
+    // The chat goes on in another session: open that one.
+    if (event.data.movedTo !== undefined && event.data.movedTo !== id) {
+      onOpenChat(client, event.data.movedTo);
+      return;
+    }
     if (loading.current) {
       buffered.current.push(event.data);
       return;
@@ -333,10 +309,55 @@ export function ChatView({
     setState(next);
   });
 
+  // Earlier history (a Claude app chat's earlier sessions), fetched a page at a
+  // time as the reader nears the top: `items` are the entries from `start` to
+  // `total`, the newest end of it.
+  const [earlierState, setEarlier] = useState<{ total: number; start: number; items: ChatItem[] }>({ total: 0, start: 0, items: [] });
+  const earlierTotal = state?.earlier?.total ?? 0;
+  // A load with another total starts over from the end, at once: a scroll before any effect runs sees it.
+  const earlier = earlierState.total === earlierTotal ? earlierState : { total: earlierTotal, start: earlierTotal, items: NO_ITEMS };
+  const earlierRef = useRef(earlier);
+  earlierRef.current = earlier;
+  const fetchingEarlier = useRef(false);
+  /** Distance from the bottom to keep when older entries are added above. */
+  const keepFromBottom = useRef<number | null>(null);
+  /** An item to scroll to once the page holding it renders. */
+  const pendingJump = useRef<string | null>(null);
+  /** Fetch the page before the loaded part (reaching back to `until`, when given); resolves to where it starts. */
+  const loadOlder = useCallback(
+    async (until?: number): Promise<number> => {
+      const current = earlierRef.current;
+      if (fetchingEarlier.current || current.start <= 0) return current.start;
+      fetchingEarlier.current = true;
+      const end = current.start;
+      const limit = until === undefined ? EARLIER_PAGE : Math.min(EARLIER_MAX, Math.max(EARLIER_PAGE, end - until + 10));
+      try {
+        const page = await rpc.call("chat_earlier", { client, id, end, limit });
+        const element = scroller.current;
+        if (pendingJump.current === null && element !== null) keepFromBottom.current = element.scrollHeight - element.scrollTop;
+        const next = { ...current, start: page.start, items: [...page.items, ...current.items] };
+        earlierRef.current = next;
+        setEarlier((latest) => {
+          const base = latest.total === current.total ? latest : current;
+          return base.start === end ? next : base;
+        });
+        return page.start;
+      } catch (cause) {
+        setFailure(errorMessage(cause));
+        return end;
+      } finally {
+        fetchingEarlier.current = false;
+      }
+    },
+    [rpc, client, id],
+  );
+
   // Follow the end of the conversation: a chat opens scrolled to its newest
   // message, and stays there while the user has not scrolled up. Markdown,
   // code, and diffs can grow after the first paint, so size changes re-pin too.
   const followEnd = useRef(true);
+  const windowedRef = useRef(false);
+  const [atEnd, setAtEnd] = useState(true);
   useLayoutEffect(() => {
     const element = scroller.current;
     if (element === null) return;
@@ -349,6 +370,40 @@ export function ChatView({
     for (const child of Array.from(element.children)) observer.observe(child);
     return () => observer.disconnect();
   }, [state?.items]);
+  const jumpToEnd = () => {
+    const element = scroller.current;
+    if (element === null) return;
+    followEnd.current = true;
+    setAtEnd(true);
+    element.scrollTop = element.scrollHeight;
+  };
+  /** Scroll to a loaded item: through the window when the list is windowed, else to its element. */
+  const scrollToItem = (itemId: string) => {
+    if (rowWindow.offsetOf(itemId) !== null && windowedRef.current) {
+      rowWindow.scrollToKey(itemId);
+      return;
+    }
+    const target = Array.from(scroller.current?.querySelectorAll("[data-item-id]") ?? []).find((element) => element.getAttribute("data-item-id") === itemId);
+    target?.scrollIntoView?.({ block: "start" });
+  };
+  const jumpTo = async (itemId: string) => {
+    setPromptsOpen(false);
+    followEnd.current = false;
+    setAtEnd(false);
+    const prompt = stateRef.current?.earlier?.prompts.find((candidate) => candidate.id === itemId);
+    if (prompt !== undefined && prompt.index < earlierRef.current.start) {
+      // Fetch pages back to the prompt, then scroll to it once they render.
+      pendingJump.current = itemId;
+      let start = earlierRef.current.start;
+      for (let tries = 0; start > prompt.index && tries < 20; tries += 1) {
+        const reached = await loadOlder(prompt.index);
+        if (reached === start) break;
+        start = reached;
+      }
+      return;
+    }
+    scrollToItem(itemId);
+  };
 
   // `acting` as a ref: a second Enter before the next render must see the first send.
   const actingRef = useRef(false);
@@ -367,11 +422,27 @@ export function ChatView({
   };
 
   const running = state?.status === "running";
+  /** Send a reply offered as a button (the Claude app's next-step box), as if typed. */
+  const sendReply = (text: string) => {
+    if (actingRef.current) return;
+    followEnd.current = true;
+    setAtEnd(true);
+    void act(() => rpc.call("chat_send", { client, id, text, ...choiceToSend(choice, models) }));
+  };
   const send = () => {
     const text = draft.trim();
     if (text === "" || voiceActive || actingRef.current) return;
+    const files = attachments;
     setDraft("");
-    void act(() => rpc.call("chat_send", { client, id, text }));
+    setAttachments([]);
+    void act(() =>
+      rpc.call("chat_send", { client, id, text, ...choiceToSend(choice, models), ...(files.length > 0 ? { attachments: files } : {}) }).catch((cause: unknown) => {
+        // The message did not go out: give it back.
+        setDraft((current) => (current === "" ? text : current));
+        setAttachments((current) => (current.length === 0 ? files : current));
+        throw cause;
+      }),
+    );
   };
   const startEdit = async (messageId: string, text: string) => {
     await act(async () => {
@@ -394,6 +465,90 @@ export function ChatView({
       onOpenChat(next.client, next.id);
     });
 
+  const allItems = useMemo(() => (earlier.items.length === 0 ? (state?.items ?? []) : [...earlier.items, ...(state?.items ?? [])]), [earlier.items, state?.items]);
+  const rows = useMemo(() => chatRows(allItems, running), [allItems, running]);
+  // The next-step box still waiting for a reply: the last one, with no message of the user's after it.
+  const openNextStep = useMemo(() => {
+    for (let index = allItems.length - 1; index >= 0; index -= 1) {
+      const entry = allItems[index]!;
+      if (entry.kind === "user") return null;
+      if (entry.kind === "nextStep") return entry.id;
+    }
+    return null;
+  }, [allItems]);
+  const windowRows = useMemo<WindowRow[]>(() => rows.map((row) => ({ key: row.key, estimate: estimateRow(row) })), [rows]);
+  const windowed = rows.length > WINDOW_MIN_ROWS;
+  windowedRef.current = windowed;
+  const rowWindow = useRowWindow(windowRows, scroller, followEnd);
+  const prompts = useMemo(
+    () => [
+      ...(state?.earlier?.prompts ?? []).map((prompt) => ({ id: prompt.id, text: prompt.text, ...(prompt.at === undefined ? {} : { at: prompt.at }) })),
+      ...(state?.items ?? []).filter((item) => item.kind === "user").map((item) => ({ id: item.id, text: item.text ?? "", ...(item.at === undefined ? {} : { at: item.at }) })),
+    ],
+    [state?.earlier?.prompts, state?.items],
+  );
+  // After older entries are added above, keep the reader where they were; then any pending jump.
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (element === null) return;
+    if (keepFromBottom.current !== null) {
+      element.scrollTop = element.scrollHeight - keepFromBottom.current;
+      keepFromBottom.current = null;
+    }
+    const target = pendingJump.current;
+    if (target !== null) {
+      pendingJump.current = null;
+      scrollToItem(target);
+    }
+    // Too little to scroll: fetch more until the view fills or history ends.
+    if (element.clientHeight > 0 && element.scrollHeight <= element.clientHeight + 40 && earlierRef.current.start > 0) void loadOlder();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [earlier.items]);
+  const renderRow = (row: ChatRow) => {
+          if (row.kind === "date") return <DateRow key={row.key} label={row.label} />;
+          if (row.kind === "took") return <TookRow key={row.key} ms={row.ms} />;
+          if (row.kind === "work") return <WorkItem key={row.key} items={row.items} live={row.live} />;
+          const item = row.item;
+          switch (item.kind) {
+            case "user":
+              return (
+                <UserItem
+                  key={item.id}
+                  item={item}
+                  client={client}
+                  busy={busy}
+                  onEdit={(text) => startEdit(item.id, text)}
+                  onFork={() => fork(item.id)}
+                  onError={setFailure}
+                />
+              );
+            case "tool":
+              return <ToolItem key={item.id} item={item} />;
+            case "thinking":
+              return <ThinkingItem key={item.id} item={item} />;
+            case "agent":
+              return <AgentItem key={item.id} item={item} />;
+            case "notice":
+              return (
+                <p key={item.id} className="text-center text-xs text-muted-foreground">
+                  {item.text}
+                </p>
+              );
+            case "asked":
+              // Codex takes the reply while its turn runs (into that turn), as the Codex app sends it.
+              return <AskedItem key={item.id} item={item} busy={acting} onReply={sendReply} />;
+            case "nextStep":
+              return <NextStepItem key={item.id} item={item} active={item.id === openNextStep && !busy} onPick={sendReply} />;
+            default:
+              return <AssistantItem key={item.id} item={item} busy={busy} onFork={() => fork(item.id)} onError={setFailure} />;
+          }
+  };
+
+  const lastRow = rows.at(-1);
+  // While a turn runs and nothing of it shows yet, the agent is thinking.
+  const thinking = running && !(lastRow?.kind === "work" && lastRow.live) && lastRow?.kind !== "date";
+  const busy = running || acting;
+
   return (
     <TooltipProvider
       delayDuration={300}
@@ -401,7 +556,14 @@ export function ChatView({
       disableHoverableContent
     >
     <div className="flex h-full min-h-0 flex-col gap-2 overflow-hidden">
-      <ContextMenu>
+      <ContextMenu
+        onOpenChange={(open) => {
+          if (open) {
+            loadQuota();
+            loadPermissions();
+          }
+        }}
+      >
         <ContextMenuTrigger asChild>
       <div className="flex shrink-0 items-center gap-2" aria-label="Chat header">
         {onBack === undefined ? null : (
@@ -413,17 +575,31 @@ export function ChatView({
         <span className="min-w-0 flex-1 truncate text-sm font-medium" title={`${CLIENT_LABEL[client]} · ${id}`}>
           {title}
         </span>
-        <span className="shrink-0 text-xs text-muted-foreground">{copied ? "Copied" : (state?.status ?? "loading")}</span>
+        <span className="shrink-0 truncate text-xs text-muted-foreground">{headerNote ?? state?.status ?? "loading"}</span>
+        <IconAction
+          icon="ListView"
+          label="Your messages"
+          hint="Jump to one of your messages"
+          className="size-7 text-muted-foreground hover:text-foreground"
+          iconClassName="size-4"
+          onClick={() => setPromptsOpen(!promptsOpen)}
+        />
       </div>
         </ContextMenuTrigger>
         <ContextMenuContent>
+          <QuotaRings quota={quota} clientLabel={CLIENT_LABEL[client]} />
+          <ContextMenuSeparator />
+          <PermissionItems permissions={permissions} onPick={setPermissionMode} />
+          <ContextMenuSeparator />
           <ContextMenuItem onSelect={() => void copyName()}>
             <Icon name="Copy" className="size-4" />
             Copy chat name
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
+      {promptsOpen ? <PromptList prompts={prompts} onPick={jumpTo} onClose={() => setPromptsOpen(false)} /> : null}
 
+      <div className="relative flex min-h-0 flex-1 flex-col">
       <div ref={scroller}
         onClickCapture={(event) => {
           // Local file links in messages open in bb's file preview, not as app routes.
@@ -445,32 +621,35 @@ export function ChatView({
         onScroll={(event) => {
           const element = event.currentTarget;
           followEnd.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+          setAtEnd(followEnd.current);
+          rowWindow.onScroll();
+          // Within a screen of the top: fetch the page before.
+          if (element.scrollTop < Math.max(element.clientHeight, 400) && earlierRef.current.start > 0) void loadOlder();
         }}
-        className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+        className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1 [overflow-anchor:none]">
         {state === null ? <p className="text-sm text-muted-foreground">Loading conversation…</p> : null}
-        {state?.items.map((item) =>
-          item.kind === "user" ? (
-            <UserItem
-              key={item.id}
-              item={item}
-              client={client}
-              busy={running || acting}
-              onEdit={(text) => startEdit(item.id, text)}
-              onFork={() => fork(item.id)}
-            />
-          ) : item.kind === "tool" ? (
-            <ToolItem key={item.id} item={item} />
-          ) : item.kind === "notice" ? (
-            <p key={item.id} className="text-center text-xs text-muted-foreground">
-              {item.text}
-            </p>
-          ) : (
-            <div key={item.id} className="text-sm">
-              <Markdown content={item.text ?? ""} />
-            </div>
-          ),
+        {state === null ? null : windowed ? (
+          <div>
+            <WindowedRows rows={windowRows} window={rowWindow} render={(index) => renderRow(rows[index]!)} />
+          </div>
+        ) : (
+          <div className="space-y-3">{rows.map((row) => renderRow(row))}</div>
         )}
-        {state?.requests.map((request) => (
+        {thinking ? (
+          <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+            <Icon name="Spinner" className="size-3.5 animate-spin" />
+            Thinking…
+          </p>
+        ) : null}
+        {state?.requests.map((request) =>
+          request.questions !== undefined ? (
+            <QuestionsCard
+              key={request.id}
+              request={{ ...request, questions: request.questions }}
+              busy={acting}
+              onSubmit={(answers) => void act(() => rpc.call("chat_answer", { client, id, requestId: request.id, answers }))}
+            />
+          ) : (
           <div key={request.id} role="alertdialog" className="space-y-2 rounded-lg border border-border bg-card p-3 text-sm">
             <p className="font-medium">{request.title}</p>
             <SourceCode content={codeText(request.detail)} path={codePath(request.id, "request.txt")} overflow="wrap" />
@@ -487,10 +666,23 @@ export function ChatView({
               ))}
             </div>
           </div>
-        ))}
+          ),
+        )}
         {pendingEdit === null ? null : (
           <EditConfirm preview={pendingEdit.preview} onConfirm={confirmEdit} onCancel={() => setPendingEdit(null)} />
         )}
+      </div>
+      {atEnd || state === null ? null : (
+        <Button
+          variant="secondary"
+          size="icon"
+          className="absolute bottom-2 right-3 size-8 rounded-full shadow-md"
+          aria-label="Jump to latest"
+          onClick={jumpToEnd}
+        >
+          <Icon name="ArrowDown" className="size-4" />
+        </Button>
+      )}
       </div>
 
       {failure ?? state?.error ? (
@@ -505,62 +697,15 @@ export function ChatView({
         onVoiceActiveChange={setVoiceActive}
         onSend={send}
         sendDisabled={acting}
+        attachments={attachments}
+        onAttachmentsChange={setAttachments}
+        models={models}
+        choice={choice}
+        onChoiceChange={setChoice}
         {...(running ? { onStop: () => void act(() => rpc.call("chat_stop", { client, id })) } : {})}
       />
     </div>
     </TooltipProvider>
-  );
-}
-
-/** The message box: Enter sends, Shift+Enter breaks the line. */
-function Composer({
-  client,
-  draft,
-  onDraftChange,
-  onVoiceActiveChange,
-  onSend,
-  sendDisabled,
-  onStop,
-  placeholder,
-}: {
-  client: ChatClient;
-  draft: string;
-  onDraftChange: (value: string) => void;
-  onVoiceActiveChange: (active: boolean) => void;
-  onSend: () => void;
-  sendDisabled: boolean;
-  /** Present while a turn runs. */
-  onStop?: () => void;
-  placeholder?: string;
-}) {
-  return (
-    <div className="flex shrink-0 items-end gap-2 rounded-lg border border-border bg-card p-2">
-      {/* bb wraps the textarea in its own box; this one gives that box the row's free width. */}
-      <div className="min-w-0 flex-1">
-        <VoiceInputTextarea
-          value={draft}
-          onValueChange={onDraftChange}
-          onVoiceInputActiveChange={onVoiceActiveChange}
-          aria-label="Message"
-          placeholder={placeholder ?? `Message ${CLIENT_LABEL[client]}`}
-          className="max-h-48 min-h-10 w-full resize-none bg-transparent text-sm outline-none"
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
-              event.preventDefault();
-              onSend();
-            }
-          }}
-        />
-      </div>
-      {onStop === undefined ? null : (
-        <Button variant="ghost" size="icon" className={cn("size-8 shrink-0")} aria-label="Stop" onClick={onStop}>
-          <Icon name="Square" className="size-4" />
-        </Button>
-      )}
-      <Button size="icon" className="size-8 shrink-0" aria-label="Send" disabled={draft.trim() === "" || sendDisabled} onClick={onSend}>
-        <Icon name="ArrowUp" className="size-4" />
-      </Button>
-    </div>
   );
 }
 
@@ -585,6 +730,9 @@ export function NewChatView({
   const rpc = useRpc<typeof rpcContract>();
   const provider = experimental_useProviders().providers.find((p) => p.id === PROVIDER_ID[client]) ?? { id: PROVIDER_ID[client] };
   const [draft, setDraft] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [choice, setChoice] = useState<ModelChoice>({});
+  const models = useChatModels(client, undefined);
   const [voiceActive, setVoiceActive] = useState(false);
   const [starting, setStarting] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -596,7 +744,7 @@ export function NewChatView({
     startingRef.current = true;
     setStarting(true);
     setFailure(null);
-    rpc.call("chat_new", { client, cwd, text }).then(
+    rpc.call("chat_new", { client, cwd, text, ...choiceToSend(choice, models), ...(attachments.length > 0 ? { attachments } : {}) }).then(
       (created) => onStarted(created.client, created.id),
       (cause: unknown) => {
         startingRef.current = false;
@@ -606,6 +754,7 @@ export function NewChatView({
     );
   };
   return (
+    <TooltipProvider delayDuration={300} disableHoverableContent>
     <div className="flex h-full min-h-0 flex-col gap-2 overflow-hidden">
       <div className="flex shrink-0 items-center gap-2" aria-label="Chat header">
         {onBack === undefined ? null : (
@@ -639,7 +788,13 @@ export function NewChatView({
         onSend={start}
         sendDisabled={starting}
         placeholder={`Start a ${CLIENT_LABEL[client]} chat`}
+        attachments={attachments}
+        onAttachmentsChange={setAttachments}
+        models={models}
+        choice={choice}
+        onChoiceChange={setChoice}
       />
     </div>
+    </TooltipProvider>
   );
 }

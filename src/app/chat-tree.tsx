@@ -2,7 +2,7 @@
 // and Codex chats and their forks. A row click opens the chat the way the
 // "Open … chats in" setting says; hover actions (or a long press) pick a way.
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import type { ReactNode } from "react";
 import {
   experimental_ProviderIcon as ProviderIcon,
   experimental_useProviders,
@@ -10,8 +10,9 @@ import {
   useSettings,
 } from "@get-bb/plugin-sdk/app";
 import { useOpenChatView, useOpenNewChatView } from "./routes";
-import { PROJECTLESS_KEY, type Chat, type ChatClient, type OpenVia, type Project } from "../shared/contract";
+import { PROJECTLESS_KEY, type Chat, type ChatActivity, type ChatClient, type OpenVia, type Project } from "../shared/contract";
 import { IconAction } from "./icon-action";
+import { useLongPress } from "./long-press";
 import { threadOnScreen, useShowOpenedTerminal, type OpenStatus } from "./terminal-opening";
 import { errorMessage } from "../shared/text";
 import { useChats, useExpanded, useRevealRequest } from "./use-chats";
@@ -72,6 +73,56 @@ function filterProjects(projects: Project[], query: string): Project[] {
   });
 }
 
+/** How many chats have an agent at work: running a turn, or waiting on the user. */
+interface ActivityCounts {
+  running: number;
+  waiting: number;
+}
+
+export function activityCounts(chats: Iterable<Chat>): ActivityCounts {
+  const counts = { running: 0, waiting: 0 };
+  for (const chat of chats) if (chat.activity !== undefined) counts[chat.activity] += 1;
+  return counts;
+}
+
+const ACTIVITY_LABEL: Record<ChatActivity, string> = { running: "Running", waiting: "Waiting for you" };
+
+/** A chat's own activity: bb's spinner while a turn runs, a bell while it waits on the user. */
+function ActivityMark({ activity }: { activity: ChatActivity }) {
+  return activity === "running" ? (
+    <Icon name="Spinner" aria-label={ACTIVITY_LABEL.running} className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+  ) : (
+    <Icon name="BellDot" aria-label={ACTIVITY_LABEL.waiting} className="size-3.5 shrink-0 text-amber-500" />
+  );
+}
+
+/** Activity folded out of sight, e.g. "2 running, 1 waiting for you"; nothing when there is none. */
+function FoldedActivity({ counts }: { counts: ActivityCounts }) {
+  if (counts.running === 0 && counts.waiting === 0) return null;
+  const text = [
+    counts.running > 0 ? `${counts.running} running` : null,
+    counts.waiting > 0 ? `${counts.waiting} waiting for you` : null,
+  ]
+    .filter((part) => part !== null)
+    .join(", ");
+  return (
+    <span className="flex shrink-0 items-center gap-0.5 text-xs text-muted-foreground" title={text} aria-label={text}>
+      {counts.waiting > 0 ? (
+        <>
+          <Icon name="BellDot" aria-hidden className="size-3 text-amber-500" />
+          {counts.waiting}
+        </>
+      ) : null}
+      {counts.running > 0 ? (
+        <>
+          <Icon name="Spinner" aria-hidden className="size-3 animate-spin" />
+          {counts.running}
+        </>
+      ) : null}
+    </span>
+  );
+}
+
 function TreeRow({
   depth,
   open,
@@ -80,6 +131,7 @@ function TreeRow({
   label,
   title,
   count,
+  activity,
   actions,
 }: {
   depth: number;
@@ -89,6 +141,8 @@ function TreeRow({
   label: string;
   title?: string;
   count: number;
+  /** Activity of the chats below, shown while the row is folded. */
+  activity?: ActivityCounts;
   /** Buttons after the count. Siblings of the fold toggle, so a click on the row never reaches them. */
   actions?: ReactNode;
 }) {
@@ -105,6 +159,7 @@ function TreeRow({
         <Icon name={open ? "ChevronDown" : "ChevronRight"} className="size-3.5 shrink-0 text-muted-foreground" />
         {icon}
         <span className="min-w-0 flex-1 truncate">{label}</span>
+        {!open && activity !== undefined ? <FoldedActivity counts={activity} /> : null}
         <span className="shrink-0 text-xs text-muted-foreground">{count}</span>
       </button>
       {actions}
@@ -269,64 +324,17 @@ function buildForkTree(chats: Chat[]): ChatNode[] {
   return roots.sort((a, b) => b.latest - a.latest);
 }
 
+/** Every chat below `node`: its forks, its side chats, and theirs. */
+function chatsBelow(node: ChatNode): Chat[] {
+  return [...node.forks, ...node.sideChats].flatMap((child) => [child.chat, ...chatsBelow(child)]);
+}
+
 /** What a chat's fold toggle shows or hides, e.g. "2 forks and 3 side chats". */
 function childrenLabel(item: ChatNode): string {
   const parts: string[] = [];
   if (item.forks.length > 0) parts.push(`${item.forks.length} ${item.forks.length === 1 ? "fork" : "forks"}`);
   if (item.sideChats.length > 0) parts.push(`${item.sideChats.length} ${item.sideChats.length === 1 ? "side chat" : "side chats"}`);
   return parts.join(" and ");
-}
-
-/** How long a touch must stay down, without moving, to open a row's actions. */
-const LONG_PRESS_MS = 500;
-const LONG_PRESS_SLOP_PX = 10;
-
-/**
- * Long press on touch screens (no hover there, so a row's action buttons
- * never show) and right-click with a mouse both call `onLongPress`. `consume`
- * tells the click that ends a long press not to open the chat as well.
- */
-function useLongPress(onLongPress: () => void) {
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const origin = useRef<{ x: number; y: number } | null>(null);
-  const fired = useRef(false);
-  const cancel = () => {
-    if (timer.current !== null) clearTimeout(timer.current);
-    timer.current = null;
-    origin.current = null;
-  };
-  useEffect(() => cancel, []);
-  return {
-    consume: () => {
-      const wasLongPress = fired.current;
-      fired.current = false;
-      return wasLongPress;
-    },
-    handlers: {
-      onPointerDown: (event: ReactPointerEvent) => {
-        if (event.pointerType === "mouse") return;
-        fired.current = false;
-        origin.current = { x: event.clientX, y: event.clientY };
-        timer.current = setTimeout(() => {
-          timer.current = null;
-          fired.current = true;
-          onLongPress();
-        }, LONG_PRESS_MS);
-      },
-      onPointerMove: (event: ReactPointerEvent) => {
-        const start = origin.current;
-        if (start !== null && Math.hypot(event.clientX - start.x, event.clientY - start.y) > LONG_PRESS_SLOP_PX) cancel();
-      },
-      onPointerUp: cancel,
-      onPointerCancel: cancel,
-      onContextMenu: (event: { preventDefault(): void }) => {
-        // Mobile browsers also raise this on a long press; the menu just stays open.
-        event.preventDefault();
-        cancel();
-        onLongPress();
-      },
-    },
-  };
 }
 
 function ChatRow({
@@ -345,8 +353,8 @@ function ChatRow({
   onView: () => void;
   /** A chat just started from a "New chat" button, revealed in the tree. */
   highlighted?: boolean;
-  /** Present when the chat has forks or side chats: what is under it and its fold state. */
-  forks?: { count: number; label: string; open: boolean; onToggle: () => void };
+  /** Present when the chat has forks or side chats: what is under it, their activity, and its fold state. */
+  forks?: { count: number; label: string; activity: ActivityCounts; open: boolean; onToggle: () => void };
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const longPress = useLongPress(() => setMenuOpen(true));
@@ -386,10 +394,12 @@ function ChatRow({
           onClick={() => {
             if (!longPress.consume()) onOpen();
           }}
-          title={`${chat.title}\n${chat.id}`}
+          title={`${chat.title}\n${chat.id}${chat.activity === undefined ? "" : `\n${ACTIVITY_LABEL[chat.activity]}`}`}
           className="flex min-w-0 flex-1 items-center gap-2 py-1 text-left text-sm disabled:opacity-60"
         >
+          {chat.activity === undefined ? null : <ActivityMark activity={chat.activity} />}
           <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+          {forks === undefined || forks.open ? null : <FoldedActivity counts={forks.activity} />}
           {forks === undefined ? null : (
             <span className="shrink-0 text-xs text-muted-foreground">{forks.count}</span>
           )}
@@ -507,7 +517,15 @@ function ClientGroup({
           highlighted={highlighted === `${item.chat.client}:${item.chat.id}`}
           {...(children === 0
             ? {}
-            : { forks: { count: children, label: childrenLabel(item), open: forksOpen, onToggle: () => toggle(forksNode) } })}
+            : {
+                forks: {
+                  count: children,
+                  label: childrenLabel(item),
+                  activity: activityCounts(chatsBelow(item)),
+                  open: forksOpen,
+                  onToggle: () => toggle(forksNode),
+                },
+              })}
         />
         {forksOpen ? item.forks.map((fork) => renderChat(fork, depth + 1)) : null}
         {forksOpen && item.sideChats.length > 0 ? (
@@ -520,6 +538,7 @@ function ClientGroup({
               label="Side chats"
               title="Side chats opened from this chat in the Claude app"
               count={item.sideChats.length}
+              activity={activityCounts(item.sideChats.flatMap((side) => [side.chat, ...chatsBelow(side)]))}
             />
             {sideOpen ? item.sideChats.map((side) => renderChat(side, depth + 2)) : null}
           </>
@@ -543,6 +562,7 @@ function ClientGroup({
         }
         label={label}
         count={chats.length}
+        activity={activityCounts(chats)}
         actions={
           project.key === PROJECTLESS_KEY ? (
             // Codex's new-chat link cannot ask for "no project" (it keeps the project
@@ -582,10 +602,11 @@ function ClientGroup({
             <button
               type="button"
               onClick={() => setLimit(limit + PAGE * 2)}
-              className="w-full py-1 text-left text-xs text-muted-foreground hover:text-foreground"
+              className="flex w-full items-center gap-2 py-1 text-left text-xs text-muted-foreground hover:text-foreground"
               style={{ paddingLeft: `${14 + 22}px` }}
             >
               Show {Math.min(roots.length - limit, PAGE * 2)} more of {roots.length - limit}
+              <FoldedActivity counts={activityCounts(roots.slice(limit).flatMap((root) => [root.chat, ...chatsBelow(root)]))} />
             </button>
           ) : null}
         </>
@@ -784,6 +805,7 @@ export function ChatTree({ className }: { className?: string }) {
                     label={project.name}
                     title={project.path}
                     count={project.chats.length}
+                    activity={activityCounts(project.chats)}
                   />
                   {open
                     ? clientGroupsByActivity(project.chats).map(({ client, label, providerId, chats }) => {

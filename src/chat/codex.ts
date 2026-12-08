@@ -1,13 +1,27 @@
 // Codex chats in the chat view, through `codex app-server` (JSON-RPC over
 // stdio, the protocol Codex's own clients use): history, sending, stopping,
 // editing in place by reverting the thread, forking, and approvals.
+import { ASYNC_QUESTION_TOOL, callOfQuestion, parseQuestionReply, questionItemId, questionReplyText } from "../shared/codex-questions";
 import { spawn, type ChildProcess } from "node:child_process";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline";
-import { ChatSession, clip, pendingUserItem, withTimeout } from "./hub";
-import type { ChatItem, ChatRequest, EditPreview } from "../shared/contract";
+import {
+  attachmentNames,
+  ChatSession,
+  clip,
+  NO_SEND_OPTIONS,
+  noticeItem,
+  pendingUserItem,
+  withAttachedFiles,
+  withTimeout,
+  type SendOptions,
+} from "./hub";
+import type { ChatItem, ChatModel, ChatModels, ChatPermissions, ChatQuestion, ChatQuota, ChatRequest, EditPreview, PermissionMode } from "../shared/contract";
+import { newestRecord } from "./records";
 import {
   outputText,
+  relativePaths,
   presentCodexWebSearch,
   presentCommand,
   presentFileChange,
@@ -24,16 +38,28 @@ const REQUEST_TIMEOUT_MS = 60_000;
 
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 
-/** Map one Codex thread item to a chat item; null for items the view does not show. */
-function mapCodexItem(item: Json, turnId: string | null): ChatItem | null {
+const fileName = (value: string): string => value.split(/[\\/]/).filter(Boolean).at(-1) ?? value;
+
+/** A wait's length as people say it: "25 s", "2 min". */
+function waitLength(ms: number): string {
+  return ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`;
+}
+
+/**
+ * Map one Codex thread item to a chat item; null for items the view does not
+ * show. `cwd` is the thread's folder: tool rows name paths inside it relative to it.
+ */
+function mapCodexItem(item: Json, turnId: string | null, cwd: string | null = null): ChatItem | null {
   const id = text(item.id) || `${turnId ?? "item"}-${text(item.type)}`;
-  const base = { id, turnId, text: null, tool: null, patches: null, editable: false } as const;
+  const time = typeof item.completedAtMs === "number" ? item.completedAtMs : typeof item.startedAtMs === "number" ? item.startedAtMs : undefined;
+  const base = { id, turnId, text: null, tool: null, patches: null, editable: false, ...(time === undefined ? {} : { at: time }) } as const;
   const tool = (name: string, view: ToolPresentation, input: unknown, output: unknown, status: unknown): ChatItem => ({
     ...base,
     kind: "tool",
     tool: {
       name,
       ...view,
+      summary: relativePaths(view.summary, cwd),
       input: clip(typeof input === "string" ? input : JSON.stringify(input ?? null, null, 2)),
       output: outputText(output),
       status: typeof status === "string" ? status : null,
@@ -43,7 +69,26 @@ function mapCodexItem(item: Json, turnId: string | null): ChatItem | null {
     case "userMessage": {
       const content = Array.isArray(item.content) ? (item.content as Json[]) : [];
       const prompt = content.filter((c) => c.type === "text").map((c) => text(c.text)).join("\n");
-      return { ...base, kind: "user", text: prompt, editable: turnId !== null };
+      const attachments = content.flatMap((c) =>
+        c.type === "localImage" ? [fileName(text(c.path))] : c.type === "image" ? ["Image"] : c.type === "mention" ? [text(c.name) || fileName(text(c.path))] : [],
+      );
+      return { ...base, kind: "user", text: prompt, editable: turnId !== null, ...(attachments.length > 0 ? { attachments } : {}) };
+    }
+    case "reasoning": {
+      const parts = (value: unknown) => (Array.isArray(value) ? value.map(text).filter((t) => t.trim() !== "") : []);
+      const summary = parts(item.summary);
+      const thought = (summary.length > 0 ? summary : parts(item.content)).join("\n\n");
+      return thought === "" ? null : { ...base, kind: "thinking", text: thought };
+    }
+    case "contextCompaction":
+      return noticeItem(id, "Context compacted");
+    case "imageView": {
+      const file = text(item.path);
+      return tool("view image", { icon: "Eye", summary: `Viewed image ${file}`, links: [] }, file, null, "completed");
+    }
+    case "sleep": {
+      const ms = typeof item.durationMs === "number" ? item.durationMs : 0;
+      return tool("wait", { icon: "Clock", summary: `Waited ${waitLength(ms)}`, links: [] }, { durationMs: ms }, null, "completed");
     }
     case "agentMessage":
       return text(item.text).trim() === "" ? null : { ...base, kind: "assistant", text: text(item.text) };
@@ -72,11 +117,28 @@ function mapCodexItem(item: Json, turnId: string | null): ChatItem | null {
   }
 }
 
-export function mapCodexTurns(turns: Json[]): ChatItem[] {
+/** The note that ends a turn that did not complete; null for a completed or running one. */
+function turnEndNotice(turn: Json, turnId: string | null): ChatItem | null {
+  const id = `${turnId ?? "turn"}:end`;
+  const at = typeof turn.completedAt === "number" ? { at: turn.completedAt * 1000 } : {};
+  if (turn.status === "interrupted") return { ...noticeItem(id, "Interrupted"), ...at };
+  if (turn.status !== "failed") return null;
+  const message = text((turn.error as Json | null)?.message);
+  return { ...noticeItem(id, message === "" ? "The turn failed" : `The turn failed: ${message}`), ...at };
+}
+
+export function mapCodexTurns(turns: Json[], cwd: string | null = null): ChatItem[] {
   return turns.flatMap((turn) => {
     const turnId = text(turn.id) || null;
-    const items = Array.isArray(turn.items) ? (turn.items as Json[]) : [];
-    return items.flatMap((item) => mapCodexItem(item, turnId) ?? []);
+    const started = typeof turn.startedAt === "number" ? turn.startedAt * 1000 : undefined;
+    const items = (Array.isArray(turn.items) ? (turn.items as Json[]) : []).flatMap((item) => {
+      const mapped = mapCodexItem(item, turnId, cwd);
+      if (mapped === null) return [];
+      // A user message carries no time of its own: the turn starts with it.
+      return mapped.kind === "user" && mapped.at === undefined && started !== undefined ? [{ ...mapped, at: started }] : [mapped];
+    });
+    const end = turnEndNotice(turn, turnId);
+    return end === null ? items : [...items, end];
   });
 }
 
@@ -245,7 +307,215 @@ export const stopCodexAppServer = (): void => appServer.stop();
 
 // ---------------------------------------------------------------- driver
 
-const userInput = (value: string) => [{ type: "text", text: value, text_elements: [] }];
+/** A Codex message: its text, then images by their saved paths. */
+const userInput = (value: string, images: string[] = []): Json[] => [
+  { type: "text", text: value, text_elements: [] },
+  ...images.map((file) => ({ type: "localImage", path: file })),
+];
+
+/** Codex's permission presets: an approval policy and a sandbox, as `turn/start` takes them. */
+const CODEX_PERMISSIONS: (PermissionMode & { approvalPolicy: string; sandboxPolicy: Json; sandbox: string })[] = [
+  {
+    id: "read-only",
+    label: "Read only",
+    description: "Reads files; asks before changing anything",
+    approvalPolicy: "on-request",
+    sandbox: "read-only",
+    sandboxPolicy: { type: "readOnly", networkAccess: false },
+  },
+  {
+    id: "workspace",
+    label: "Workspace",
+    description: "Edits files and runs commands in the chat's folder; asks for anything beyond it",
+    approvalPolicy: "on-request",
+    sandbox: "workspace-write",
+    sandboxPolicy: { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+  },
+  {
+    id: "full-access",
+    label: "Full access",
+    description: "Runs anything without asking, with no sandbox",
+    approvalPolicy: "never",
+    sandbox: "danger-full-access",
+    sandboxPolicy: { type: "dangerFullAccess" },
+  },
+];
+
+/** The preset of a turn's recorded approval policy and sandbox; null for another combination. */
+export function codexPermissionPreset(approvalPolicy: unknown, sandbox: unknown): string | null {
+  return CODEX_PERMISSIONS.find((preset) => preset.approvalPolicy === approvalPolicy && preset.sandbox === sandbox)?.id ?? null;
+}
+
+/**
+ * `item/tool/requestUserInput` questions for the view: each with its id, its
+ * choices (none for a question answered in text), `isOther` (the user may
+ * type their own answer), and `isSecret` (hidden while typed).
+ */
+export function codexQuestions(params: Json): ChatQuestion[] {
+  return (Array.isArray(params.questions) ? (params.questions as Json[]) : []).flatMap((question): ChatQuestion[] => {
+    const id = text(question.id);
+    if (id === "") return [];
+    const options = (Array.isArray(question.options) ? (question.options as Json[]) : [])
+      .map((option) => ({ label: text(option.label), description: text(option.description) }))
+      .filter((option) => option.label !== "");
+    return [{ id, header: text(question.header), question: text(question.question), options, multiSelect: false, other: question.isOther === true || options.length === 0, secret: question.isSecret === true }];
+  });
+}
+
+/** One `request_user_input_async` call: its questions (title, choices or none), and when it was made. */
+export interface AsyncQuestionCall {
+  callId: string;
+  at: number | undefined;
+  questions: { title: string; options: string[] }[];
+}
+
+const asyncCallCache = new Map<string, { mtimeMs: number; size: number; calls: AsyncQuestionCall[] }>();
+
+/** The async question calls in one rollout file, reread only when it changed. */
+async function asyncCallsOfFile(file: string): Promise<AsyncQuestionCall[]> {
+  const info = await stat(file);
+  const cached = asyncCallCache.get(file);
+  if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.calls;
+  const calls: AsyncQuestionCall[] = [];
+  for (const line of (await readFile(file, "utf8")).split("\n")) {
+    if (!line.includes(ASYNC_QUESTION_TOOL)) continue;
+    try {
+      const record = JSON.parse(line) as Json;
+      const payload = (record.payload ?? {}) as Json;
+      if (record.type !== "response_item" || payload.name !== ASYNC_QUESTION_TOOL || typeof payload.call_id !== "string") continue;
+      const args = JSON.parse(text(payload.arguments) || "{}") as Json;
+      const questions = (Array.isArray(args.questions) ? (args.questions as Json[]) : []).map((question) => ({
+        title: text(question.title) || text(question.question),
+        options: Array.isArray(question.options) ? (question.options as unknown[]).map((option) => (typeof option === "string" ? option : text((option as Json)?.label))).filter((label) => label !== "") : [],
+      }));
+      const at = Date.parse(text(record.timestamp));
+      calls.push({ callId: payload.call_id, at: Number.isFinite(at) ? at : undefined, questions });
+    } catch {
+      // A line being written.
+    }
+  }
+  asyncCallCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, calls });
+  return calls;
+}
+
+/**
+ * The thread's async question calls, from its rollout file and the other
+ * segments of the thread in the same folder (`rollout-…-<thread id>[_<segment>].jsonl`).
+ */
+export async function asyncQuestionCalls(rollout: string, threadId: string): Promise<AsyncQuestionCall[]> {
+  const file = rollout.replace(/^\\\\\?\\/, "");
+  const folder = path.dirname(file);
+  const names = (await readdir(folder).catch(() => [] as string[])).filter((name) => name.includes(threadId) && name.endsWith(".jsonl"));
+  const files = names.length > 0 ? names.map((name) => path.join(folder, name)) : [file];
+  const calls = (await Promise.all(files.map((entry) => asyncCallsOfFile(entry).catch(() => [])))).flat();
+  return [...new Map(calls.map((call) => [call.callId, call])).values()];
+}
+
+/**
+ * History with the async questions: each call becomes an `asked` item placed
+ * by its time, with the answers from the reply messages, which are then not
+ * listed on their own. A reply to a call not found reads as its questions and
+ * answers, not as raw text, and is not editable.
+ */
+export function withAsyncQuestions(items: ChatItem[], calls: AsyncQuestionCall[]): ChatItem[] {
+  const answers = new Map<string, string>();
+  const known = new Set(calls.map((call) => call.callId));
+  const kept: ChatItem[] = [];
+  for (const item of items) {
+    const replies = item.kind === "user" && item.text !== null ? parseQuestionReply(item.text) : null;
+    if (replies === null || replies.length === 0) {
+      kept.push(item);
+      continue;
+    }
+    for (const reply of replies) answers.set(reply.questionItemId, reply.answer);
+    if (replies.every((reply) => known.has(callOfQuestion(reply.questionItemId) ?? ""))) continue;
+    kept.push({ ...item, text: questionReplyText(replies), editable: false });
+  }
+  const result = [...kept];
+  for (const call of [...calls].sort((a, b) => (a.at ?? 0) - (b.at ?? 0))) {
+    const questions: ChatQuestion[] = call.questions.map((question, index) => ({
+      id: questionItemId(call.callId, index),
+      header: "",
+      question: question.title,
+      options: question.options.map((label) => ({ label, description: "" })),
+      multiSelect: false,
+      other: true,
+      secret: false,
+    }));
+    const given = questions.filter((question) => answers.has(question.id));
+    const item: ChatItem = {
+      id: `asked-${call.callId}`,
+      kind: "asked",
+      turnId: null,
+      text: null,
+      tool: null,
+      patches: null,
+      editable: false,
+      ...(call.at === undefined ? {} : { at: call.at }),
+      asked: { questions, answers: given.length > 0 ? Object.fromEntries(given.map((question) => [question.id, answers.get(question.id)!])) : null },
+    };
+    const index = call.at === undefined ? -1 : result.findIndex((entry) => entry.at !== undefined && entry.at > call.at!);
+    if (index === -1) result.push(item);
+    else result.splice(index, 0, item);
+  }
+  return result;
+}
+
+/** A usage window's name from its length: "5 hours", "Week", or the length. */
+export function windowLabel(minutes: number | null): string {
+  if (minutes === null) return "Limit";
+  if (minutes === 10_080) return "Week";
+  if (minutes % 1440 === 0) return `${minutes / 1440} ${minutes === 1440 ? "day" : "days"}`;
+  if (minutes % 60 === 0) return `${minutes / 60} ${minutes === 60 ? "hour" : "hours"}`;
+  return `${minutes} min`;
+}
+
+/** Usage limits are asked again after this long. */
+const QUOTA_TTL_MS = 60_000;
+let quotaCache: { at: number; quota: ChatQuota } | null = null;
+
+/** Codex's plan usage limits (`account/rateLimits/read`): the windows its plan has, e.g. 5 hours and a week. */
+export async function codexQuota(server: AppServer = appServer): Promise<ChatQuota> {
+  if (quotaCache !== null && Date.now() - quotaCache.at < QUOTA_TTL_MS) return quotaCache.quota;
+  const { rateLimits } = await server.request<{ rateLimits: Json | null }>("account/rateLimits/read", {});
+  const windows = [rateLimits?.primary, rateLimits?.secondary].flatMap((value) => {
+    if (value === null || typeof value !== "object") return [];
+    const entry = value as Json;
+    if (typeof entry.usedPercent !== "number") return [];
+    return [
+      {
+        label: windowLabel(typeof entry.windowDurationMins === "number" ? entry.windowDurationMins : null),
+        usedPercent: entry.usedPercent,
+        // Codex reports seconds.
+        resetsAt: typeof entry.resetsAt === "number" ? entry.resetsAt * 1000 : null,
+      },
+    ];
+  });
+  const quota = { windows, note: windows.length > 0 ? null : "Codex reports no plan limits for this account" };
+  quotaCache = { at: Date.now(), quota };
+  return quota;
+}
+
+/** How long Codex's model list is reused before it is asked again. */
+const MODELS_TTL_MS = 10 * 60_000;
+let modelCache: { at: number; models: ChatModel[] } | null = null;
+
+/** The models Codex offers (`model/list`), its default first. */
+export async function codexModels(server: AppServer = appServer): Promise<ChatModel[]> {
+  if (modelCache !== null && Date.now() - modelCache.at < MODELS_TTL_MS) return modelCache.models;
+  const { data } = await server.request<{ data: Json[] }>("model/list", {});
+  const models = data
+    .filter((model) => model.hidden !== true && typeof model.model === "string")
+    .sort((a, b) => Number(b.isDefault === true) - Number(a.isDefault === true))
+    .map((model) => ({
+      id: String(model.model),
+      label: text(model.displayName) || String(model.model),
+      efforts: (Array.isArray(model.supportedReasoningEfforts) ? (model.supportedReasoningEfforts as Json[]) : []).map((e) => text(e.reasoningEffort)).filter((e) => e !== ""),
+      defaultEffort: text(model.defaultReasoningEffort) || null,
+    }));
+  modelCache = { at: Date.now(), models };
+  return models;
+}
 /** The answer to a request the user can no longer give: decline when offered. */
 const declineAnswer = (request: ChatRequest) => (request.options.some((o) => o.id === "decline") ? "decline" : request.options[0]!.id);
 
@@ -259,6 +529,10 @@ export class CodexChat {
   private completedTurnId: string | null = null;
   private closeWhenIdle = false;
   private disposed = false;
+  /** The thread's folder, from its last read; tool rows name paths relative to it. */
+  private cwd: string | null = null;
+  /** The model and effort the user picked in the view; the thread's own until then. */
+  private readonly picked: { model?: string; effort?: string; permissions?: string } = {};
   private readonly live = new Map<string, ChatItem>();
   private readonly handlers: { onNotification: NotificationHandler; onRequest: ServerRequestHandler };
   private readonly stopWatchingExit: () => void;
@@ -306,11 +580,61 @@ export class CodexChat {
   }
 
   async history(): Promise<ChatItem[]> {
-    const { thread } = await this.server.request<{ thread: { turns: Json[] } }>("thread/read", {
+    const { thread } = await this.server.request<{ thread: { turns: Json[]; cwd?: unknown; path?: unknown } }>("thread/read", {
       threadId: this.threadId,
       includeTurns: true,
     });
-    return mapCodexTurns(thread.turns);
+    this.cwd = typeof thread.cwd === "string" ? thread.cwd : this.cwd;
+    const items = mapCodexTurns(thread.turns, this.cwd);
+    // Questions asked without waiting are only in the rollout files, not in `thread/read`.
+    const calls = typeof thread.path === "string" ? await asyncQuestionCalls(thread.path, this.threadId).catch(() => []) : [];
+    return withAsyncQuestions(items, calls);
+  }
+
+  /** `turn/start` fields of the picked permission preset. */
+  private permissionParams(): Json {
+    const preset = CODEX_PERMISSIONS.find((candidate) => candidate.id === this.picked.permissions);
+    return preset === undefined ? {} : { approvalPolicy: preset.approvalPolicy, sandboxPolicy: preset.sandboxPolicy };
+  }
+
+  /**
+   * Codex's permission presets, and this thread's: the one picked here, else
+   * the preset of its newest turn as the rollout records it (`turn_context`
+   * `approval_policy` and `sandbox_policy`, observed with Codex 26.1106).
+   */
+  async permissions(note: string | null = null): Promise<ChatPermissions> {
+    const modes = CODEX_PERMISSIONS.map(({ id, label, description }) => ({ id, label, description }));
+    if (this.picked.permissions !== undefined) return { modes, mode: this.picked.permissions, note };
+    const { thread } = await this.server.request<{ thread: { path?: unknown } }>("thread/read", { threadId: this.threadId, includeTurns: false });
+    const mode =
+      typeof thread.path === "string"
+        ? await newestRecord(thread.path, '"turn_context"', (record) => {
+            if (record.type !== "turn_context") return undefined;
+            const payload = (record.payload ?? {}) as Json;
+            return codexPermissionPreset(payload.approval_policy, (payload.sandbox_policy as Json | undefined)?.type);
+          })
+        : undefined;
+    return { modes, mode: mode ?? null, note };
+  }
+
+  /** Pick a permission preset; it applies from the next turn, which `turn/start` sets up. */
+  async setPermissions(mode: string): Promise<ChatPermissions> {
+    if (!CODEX_PERMISSIONS.some((preset) => preset.id === mode)) throw new Error(`Unknown permission mode ${mode}`);
+    this.picked.permissions = mode;
+    return this.permissions("Applies from your next message");
+  }
+
+  /** The models Codex offers, and this thread's model and effort. */
+  async models(): Promise<ChatModels> {
+    const [models, { thread }] = await Promise.all([
+      codexModels(this.server),
+      this.server.request<{ thread: { model?: unknown; reasoningEffort?: unknown } }>("thread/read", { threadId: this.threadId, includeTurns: false }),
+    ]);
+    return {
+      models,
+      model: this.picked.model ?? (typeof thread.model === "string" ? thread.model : null),
+      effort: this.picked.effort ?? (typeof thread.reasoningEffort === "string" ? thread.reasoningEffort : null),
+    };
   }
 
   /** Resume the thread once; concurrent calls share the request. */
@@ -336,18 +660,21 @@ export class CodexChat {
     this.resumed = true;
   }
 
-  async send(value: string): Promise<void> {
+  async send(value: string, options: SendOptions = NO_SEND_OPTIONS): Promise<void> {
     if (this.disposed) throw new Error("This chat was closed; open it again to continue");
     this.closeWhenIdle = false;
     await this.ensureResumed();
     // A send while a turn starts steers that turn once it has an id.
     while (this.starting !== null) await this.starting.catch(() => undefined);
-    this.session.upsert([pendingUserItem(value)]);
+    if (options.model !== undefined) this.picked.model = options.model;
+    if (options.effort !== undefined) this.picked.effort = options.effort;
+    this.session.upsert([pendingUserItem(value, attachmentNames(options))]);
+    const input = userInput(withAttachedFiles(value, options.files), options.images.map((image) => image.path));
     if (this.activeTurnId !== null) {
-      await this.server.request("turn/steer", { threadId: this.threadId, input: userInput(value), expectedTurnId: this.activeTurnId });
+      await this.server.request("turn/steer", { threadId: this.threadId, input, expectedTurnId: this.activeTurnId });
       return;
     }
-    const starting = this.startTurn(value);
+    const starting = this.startTurn(input);
     this.starting = starting;
     try {
       await starting;
@@ -358,10 +685,17 @@ export class CodexChat {
     }
   }
 
-  private async startTurn(value: string): Promise<void> {
+  private async startTurn(input: Json[]): Promise<void> {
     this.session.setStatus("running");
     try {
-      const { turn } = await this.server.request<{ turn: { id: string } }>("turn/start", { threadId: this.threadId, input: userInput(value) });
+      // The picked model and effort apply to this turn and the ones after it.
+      const { turn } = await this.server.request<{ turn: { id: string } }>("turn/start", {
+        threadId: this.threadId,
+        input,
+        ...(this.picked.model === undefined ? {} : { model: this.picked.model }),
+        ...(this.picked.effort === undefined ? {} : { effort: this.picked.effort }),
+        ...this.permissionParams(),
+      });
       if (turn.id !== this.completedTurnId) this.activeTurnId = turn.id;
     } catch (error) {
       this.activeTurnId = null;
@@ -408,11 +742,13 @@ export class CodexChat {
   }
 
   /** Rewrite the conversation from the turn of `turnId` with `value`. */
-  async edit(turnId: string, value: string): Promise<void> {
+  /** Revert the thread to before `turnId`, whose user message is `messageId`, and send `value` there. */
+  async edit(turnId: string, value: string, messageId: string): Promise<void> {
     this.assertIdle();
     await this.ensureResumed();
     await this.server.request("thread/revert", { threadId: this.threadId, beforeTurnId: turnId });
-    this.session.reset();
+    // Views drop the edited message and what follows; the new turn appends the edited text.
+    this.session.cut(messageId);
     await this.send(value);
   }
 
@@ -430,7 +766,7 @@ export class CodexChat {
   private onNotification(method: string, params: Json): void {
     const turnId = text(params.turnId) || null;
     if (method === "item/started" || method === "item/completed") {
-      const item = mapCodexItem(params.item as Json, turnId);
+      const item = mapCodexItem(params.item as Json, turnId, this.cwd);
       if (item === null) return;
       this.live.set(item.id, item);
       this.session.upsert([item]);
@@ -475,23 +811,12 @@ export class CodexChat {
       return { decision };
     }
     if (method === "item/tool/requestUserInput") {
-      const questions = Array.isArray(params.questions) ? (params.questions as Json[]) : [];
-      const answers: Record<string, { answers: string[] }> = {};
-      for (const question of questions) {
-        const options = Array.isArray(question.options) ? (question.options as Json[]) : [];
-        if (options.length === 0) continue;
-        const choice = await this.session.ask(
-          {
-            id: `${requestId}:${text(question.id)}`,
-            title: text(question.header) || "Codex asks",
-            detail: text(question.question),
-            options: options.map((o, i) => ({ id: String(i), label: text(o.label) || String(i + 1) })),
-          },
-          "0",
-        );
-        answers[text(question.id)] = { answers: [text(options[Number(choice)]?.label)] };
-      }
-      return { answers };
+      const questions = codexQuestions(params);
+      if (questions.length === 0) return { answers: {} };
+      // Unanswered (timeout, Stop): each question's first choice, or no text.
+      const unanswered = Object.fromEntries(questions.map((question) => [question.id, question.options[0] === undefined ? [] : [question.options[0].label]]));
+      const answers = await this.session.askQuestions({ id: `${requestId}:input`, title: "Codex asks", detail: "", options: [], questions }, unanswered);
+      return { answers: Object.fromEntries(questions.map((question) => [question.id, { answers: answers?.[question.id] ?? [] }])) };
     }
     if (method === "mcpServer/elicitation/request") return { action: "decline", content: null, _meta: null };
     throw new Error(`${method} is not supported in the bb chat view`);
@@ -506,11 +831,11 @@ export class CodexChat {
 export async function startNewCodexChat(
   cwd: string,
   value: string,
-  { server = appServer }: { server?: AppServer } = {},
+  { server = appServer, options = NO_SEND_OPTIONS }: { server?: AppServer; options?: SendOptions } = {},
 ): Promise<{ id: string; chat: CodexChat }> {
   const { thread } = await server.request<{ thread: { id: string } }>("thread/start", { cwd, threadSource: "user" });
   const chat = new CodexChat(new ChatSession("codex", thread.id), thread.id, server);
   chat.markStarted();
-  await chat.send(value);
+  await chat.send(value, options);
   return { id: thread.id, chat };
 }

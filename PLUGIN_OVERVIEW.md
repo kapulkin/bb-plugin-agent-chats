@@ -5,6 +5,8 @@ your bb threads.
 
 - An **Agent chats** page and a sidebar panel: project folder → Claude Code /
   Codex → chats, forks nested under their origin, kept current as you work.
+- A spinner marks a chat whose agent is working right now, and a bell one
+  waiting for your approval; folded folders count them.
 - A click opens the chat in the side panel of the page you are on. Send
   messages, allow or deny tool use, edit any earlier message in place, or fork
   from it. File links open in bb's file preview.

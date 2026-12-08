@@ -1,10 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import zlib from "node:zlib";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import entry, { attachedViews } from "./host";
+import { claudeRecordActivity, CODEX_QUIET_MS, codexLastTurn } from "./host/activity";
+import { rolloutThreadId } from "./host/chat-index";
+import { safeFileName, saveAttachments } from "./host/attachments";
 
 const root = mkdtempSync(path.join(tmpdir(), "agent-chats-"));
 const home = path.join(root, "home");
@@ -566,5 +569,163 @@ describe("chat drivers", () => {
     // An extra close is harmless.
     await entry.handlers.chat_close(ref, chatContext);
     expect(attachedViews(ref.client, ref.id)).toBeNull();
+  });
+});
+
+describe("activity", () => {
+  const sessions = () => path.join(home, ".claude", "sessions");
+  const listed = async (force = false) =>
+    Object.fromEntries(
+      (await entry.handlers.scan({ includeBbChats: false, force }, context)).projects
+        .flatMap((project) => project.chats)
+        .map((chat) => [`${chat.client}:${chat.id}`, chat.activity]),
+    );
+  const event = (at: number, type?: string) =>
+    type === undefined
+      ? { timestamp: new Date(at).toISOString(), type: "response_item", payload: { type: "message" } }
+      : { timestamp: new Date(at).toISOString(), type: "event_msg", payload: { type } };
+
+  it("watches Claude Code's live-session records once they exist", async () => {
+    mkdirSync(sessions(), { recursive: true });
+    const listeners = new Map<string, (event: unknown) => unknown>();
+    const signals: unknown[] = [];
+    const watchContext = {
+      ...context,
+      experimental_watch: async (options: { rootPath: string }, listener: (event: unknown) => unknown) => {
+        listeners.set(options.rootPath, listener);
+        return { dispose: async () => undefined };
+      },
+      experimental_emitSignal: async (signal: string, payload: unknown) => {
+        signals.push([signal, payload]);
+      },
+    } as unknown as Parameters<typeof entry.handlers.watch>[1];
+    try {
+      await entry.handlers.watch({}, watchContext);
+      // The stores are watched already; only the new folder is added.
+      expect([...listeners.keys()]).toEqual([sessions()]);
+      const change = (name: string) => ({ kind: "changed", changes: [{ path: path.join(sessions(), name), type: "update" }] });
+      await listeners.get(sessions())!(change("123.json"));
+      await listeners.get(sessions())!(change("123.abc.key"));
+      expect(signals).toEqual([["changed", { client: "claude" }]]);
+    } finally {
+      rmSync(sessions(), { recursive: true, force: true });
+    }
+  });
+
+  it("reads Claude Code's live-session records: busy runs, waiting waits, idle and dead ones do not count", () => {
+    const alive = (pid: number) => pid === 10;
+    const record = (status: string, pid = 10) => ({ pid, sessionId: ids.titled.toUpperCase(), status });
+    expect(claudeRecordActivity(record("busy"), alive)).toEqual({ sessionId: ids.titled, activity: "running" });
+    expect(claudeRecordActivity(record("waiting"), alive)).toEqual({ sessionId: ids.titled, activity: "waiting" });
+    expect(claudeRecordActivity(record("idle"), alive)).toBeUndefined();
+    expect(claudeRecordActivity(record("busy", 11), alive)).toBeUndefined();
+    expect(claudeRecordActivity({ pid: 10, sessionId: "x", status: "busy" }, alive)).toBeUndefined();
+    expect(claudeRecordActivity(null, alive)).toBeUndefined();
+  });
+
+  it("finds a Codex rollout's last turn open until it completes or is aborted", () => {
+    const text = (...records: object[]) => jsonl(...records);
+    expect(codexLastTurn(text(event(1000, "task_started"), event(2000)), false)).toEqual({ open: true, lastEventAt: 2000 });
+    expect(codexLastTurn(text(event(1000, "task_started"), event(3000, "task_complete")), false)).toEqual({ open: false, lastEventAt: 3000 });
+    expect(codexLastTurn(text(event(1000, "task_started"), event(3000, "turn_aborted")), false).open).toBe(false);
+    // A tail cut inside a long turn has events but no boundary; the partial first line is skipped.
+    expect(codexLastTurn(`{"partial\n${text(event(5000))}`, true)).toEqual({ open: true, lastEventAt: 5000 });
+    expect(codexLastTurn(text(event(5000)), false).open).toBe(false);
+  });
+
+  it("marks running and waiting chats in the listing, a Claude app chat by any of its sessions", async () => {
+    mkdirSync(sessions(), { recursive: true });
+    const record = (sessionId: string, status: string) =>
+      JSON.stringify({ pid: process.pid, sessionId, status, cwd: repo });
+    writeFileSync(path.join(sessions(), "1.json"), record(ids.titled, "busy"));
+    writeFileSync(path.join(sessions(), "2.json"), record(ids.forkA, "waiting"));
+    // The app's chat runs in a replaced session of its chain: the chat's row shows it.
+    writeFileSync(path.join(sessions(), "3.json"), record(ids.chainOld, "busy"));
+    writeFileSync(path.join(sessions(), "4.json"), record(ids.forkB, "idle"));
+    writeFileSync(path.join(sessions(), "5.json"), "");
+    try {
+      const activity = await listed();
+      expect(activity[`claude:${ids.titled}`]).toBe("running");
+      expect(activity[`claude:${ids.forkA}`]).toBe("waiting");
+      expect(activity[`claude:${ids.chainNow}`]).toBe("running");
+      expect(activity[`claude:${ids.forkB}`]).toBeUndefined();
+    } finally {
+      rmSync(sessions(), { recursive: true, force: true });
+    }
+    expect((await listed())[`claude:${ids.titled}`]).toBeUndefined();
+  });
+
+  it("marks a Codex chat running while its last turn is open and recent", async () => {
+    const rollout = path.join(home, ".codex", "rollout-fork.jsonl");
+    const db = new DatabaseSync(path.join(home, ".codex", "state_5.sqlite"));
+    const setUpdated = (at: number) => db.prepare("UPDATE threads SET updated_at_ms = ? WHERE id = ?").run(at, ids.codexFork);
+    const meta = { type: "session_meta", payload: { id: ids.codexFork, forked_from_id: ids.codex, cwd: repo } };
+    const now = Date.now();
+    try {
+      setUpdated(now);
+      writeFileSync(rollout, jsonl(meta, event(now - 5000, "task_started"), event(now - 1000)));
+      expect((await listed(true))[`codex:${ids.codexFork}`]).toBe("running");
+      // Quiet for longer than CODEX_QUIET_MS: a turn left open by a crash.
+      writeFileSync(rollout, jsonl(meta, event(now - CODEX_QUIET_MS - 5000, "task_started")));
+      expect((await listed(true))[`codex:${ids.codexFork}`]).toBeUndefined();
+      writeFileSync(rollout, jsonl(meta, event(now - 5000, "task_started"), event(now - 1000, "task_complete")));
+      expect((await listed(true))[`codex:${ids.codexFork}`]).toBeUndefined();
+      // A thread whose index entry and rollout are both old is not read at all.
+      setUpdated(3000);
+      writeFileSync(rollout, jsonl(meta, event(now - 5000, "task_started")));
+      expect((await listed(true))[`codex:${ids.codexFork}`]).toBeUndefined();
+    } finally {
+      setUpdated(3000);
+      db.close();
+      writeFileSync(rollout, jsonl(meta));
+    }
+  });
+
+  it("reads the rollout segment the watch reports, which the index may not name", async () => {
+    const segmentName = `rollout-2026-11-19T10-00-00-${ids.codexFork}_bbbbbbbb-0000-4000-8000-0000000000aa.jsonl`;
+    expect(rolloutThreadId(path.join("x", segmentName))).toBe(ids.codexFork);
+    expect(rolloutThreadId(path.join("x", `rollout-2026-11-19T10-00-00-${ids.codexFork}.jsonl`))).toBe(ids.codexFork);
+    expect(rolloutThreadId(path.join("x", "history.jsonl"))).toBeNull();
+
+    const codexRoot = path.join(home, ".codex");
+    const segment = path.join(codexRoot, "sessions", "2026", "11", "19", segmentName);
+    mkdirSync(path.dirname(segment), { recursive: true });
+    const now = Date.now();
+    writeFileSync(segment, jsonl(event(now - 5000, "task_started"), event(now - 1000)));
+    try {
+      // The index entry is old; only the watch report points at the segment.
+      expect((await listed())[`codex:${ids.codexFork}`]).toBeUndefined();
+      await watchListeners.get(codexRoot)!({ kind: "changed", changes: [{ path: segment, type: "update" }] });
+      expect((await listed())[`codex:${ids.codexFork}`]).toBe("running");
+      writeFileSync(segment, jsonl(event(now - 5000, "task_started"), event(now - 1000, "task_complete")));
+      expect((await listed())[`codex:${ids.codexFork}`]).toBeUndefined();
+    } finally {
+      rmSync(path.join(codexRoot, "sessions"), { recursive: true, force: true });
+    }
+  });
+});
+
+describe("attachments", () => {
+  it("saves attached files under the plugin data folder: images as images, others by path", async () => {
+    const dataDir = path.join(root, "attachments-data");
+    const data = (text: string) => Buffer.from(text).toString("base64");
+    const options = await saveAttachments(
+      dataDir,
+      [
+        { name: "shot.png", mime: "image/png", data: data("png") },
+        { name: "notes.md", mime: "text/markdown", data: data("# notes") },
+        { name: "notes.md", mime: "text/markdown", data: data("# more") },
+        { name: "..\..\evil:name?.txt", mime: "text/plain", data: data("x") },
+      ],
+      { model: "m", effort: undefined },
+    );
+    expect(options.model).toBe("m");
+    expect("effort" in options).toBe(false);
+    expect(options.images.map((image) => [image.name, image.mime])).toEqual([["shot.png", "image/png"]]);
+    expect(options.files.map((file) => path.basename(file))).toEqual(["notes.md", "2-notes.md", "evil_name_.txt"]);
+    for (const file of [...options.files, options.images[0]!.path]) expect(path.dirname(file).startsWith(path.join(dataDir, "attachments"))).toBe(true);
+    expect(readFileSync(options.files[1]!, "utf8")).toBe("# more");
+    expect(safeFileName("")).toBe("file");
+    await expect(saveAttachments(dataDir, undefined, {})).resolves.toEqual({ images: [], files: [] });
   });
 });

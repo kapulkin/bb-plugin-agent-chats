@@ -23,14 +23,57 @@ const brief = (value: string): string => oneLine(value, SUMMARY_MAX);
 const isUrl = (value: string): boolean => /^https?:\/\//i.test(value);
 const fileName = (value: string): string => value.split(/[\\/]/).filter(Boolean).at(-1) ?? value;
 
+const POWERSHELL = String.raw`(?:"[^"]*(?:pwsh|powershell)(?:\.exe)?"|\S*(?:pwsh|powershell)(?:\.exe)?)\s+(?:-NoProfile\s+)?-Command\s+`;
+
 /**
  * The command a shell wrapper runs: Codex records PowerShell calls as
- * `"…pwsh.exe" -Command '<script>'`, and bash calls as `bash -lc '<script>'`.
+ * `"…pwsh.exe" -Command '<script>'` or `-Command "<script>"`, and bash calls
+ * as `bash -lc '<script>'`.
  */
 export function innerCommand(command: string): string {
-  const wrapped = /^\s*(?:"[^"]*(?:pwsh|powershell)(?:\.exe)?"|\S*(?:pwsh|powershell)(?:\.exe)?)\s+(?:-NoProfile\s+)?-Command\s+'([\s\S]*)'\s*$/i.exec(command)
+  const single = new RegExp(`^\\s*${POWERSHELL}'([\\s\\S]*)'\\s*$`, "i").exec(command)
     ?? /^\s*\S*(?:bash|sh|zsh)\s+-l?c\s+'([\s\S]*)'\s*$/.exec(command);
-  return wrapped ? wrapped[1]!.replaceAll("''", "'") : command;
+  if (single) return single[1]!.replaceAll("''", "'");
+  const double = new RegExp(`^\\s*${POWERSHELL}"([\\s\\S]*)"\\s*$`, "i").exec(command);
+  return double ? double[1]!.replaceAll('""', '"') : programName(command);
+}
+
+/**
+ * A command that starts with a full path to its program shows the program's
+ * name: Codex runs its bundled tools by such paths, written with doubled
+ * backslashes, e.g. `"C:\\Users\\…\\node.exe" script.js` reads `node script.js`.
+ */
+export function programName(command: string): string {
+  const quoted = /^(\s*)"([^"]*[\\/][^"]*)"(?=\s|$)/.exec(command);
+  const bare = quoted ? null : /^(\s*)((?:[A-Za-z]:)?[\\/][^\s"']*[\\/][^\s"'\\/]+)(?=\s|$)/.exec(command);
+  const match = quoted ?? bare;
+  if (match === null) return command;
+  const file = match[2]!.replace(/\\{2,}/g, "\\").split(/[\\/]/).at(-1) ?? match[2]!;
+  return `${match[1]}${file.replace(/\.(exe|cmd|bat)$/i, "")}${command.slice(match[0].length)}`;
+}
+
+/**
+ * `text` with paths inside `cwd` written relative to it: `<cwd>\\x` reads `x`,
+ * and `<cwd>` itself reads `.`. Matches the folder as written, with either
+ * slash, and Git Bash's `/c/…` form; case-insensitive on Windows paths.
+ */
+export function relativePaths(text: string, cwd: string | null): string {
+  if (cwd === null || cwd === "") return text;
+  const windows = /^[A-Za-z]:[\\/]/.test(cwd);
+  const parts = cwd.split(/[\\/]+/).filter(Boolean);
+  if (parts.length < 2) return text;
+  const forms = windows
+    ? [parts.join("\\"), parts.join("/"), `/${parts[0]!.slice(0, 1).toLowerCase()}/${parts.slice(1).join("/")}`]
+    : [`/${parts.join("/")}`];
+  let result = text;
+  for (const form of forms) {
+    const escaped = form.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // The folder followed by a separator, or by the end of a path.
+    result = result
+      .replace(new RegExp(`${escaped}[\\\\/]+`, windows ? "gi" : "g"), "")
+      .replace(new RegExp(`${escaped}(?=$|[\\s"';&|)])`, windows ? "gi" : "g"), ".");
+  }
+  return result;
 }
 
 /** The text an MCP or tool result carries, rather than its JSON envelope. */

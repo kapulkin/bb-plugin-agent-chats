@@ -18,6 +18,10 @@ export interface ScannedChat extends Omit<Chat, "parentId"> {
   fromBb: boolean;
   /** The chat this one was forked from, or null when it is not a fork. */
   forkOf: string | null;
+  /** Codex: the thread's rollout file, where its turns start and end. */
+  rollout?: string;
+  /** Claude app chats: the session files the app replaced, oldest first, where earlier history lives. */
+  priorSessions?: string[];
 }
 
 export const chatKey = (client: ChatClient, id: string) => `${client}:${id.toLowerCase()}`;

@@ -7,6 +7,7 @@
 // and place in the app's fork tree.
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { strongerActivity } from "./activity";
 import { chatKey, normalizeCwd, type ScannedChat } from "./scanned-chat";
 
 export interface DesktopChat {
@@ -180,12 +181,16 @@ export function applyDesktopChats(chats: ScannedChat[], desktop: DesktopChat[]):
         break;
       }
     }
+    // The app runs a chat in one of its sessions at a time; any of them at work shows on the chat.
+    const activity = members.map((m) => m.activity).reduce(strongerActivity, undefined);
     replaced.set(shownKey, {
       ...shown,
       title: record.title ?? shown.title,
       cwd: record.cwd ?? shown.cwd,
       forkOf,
+      priorSessions: record.priors,
       updatedAt: Math.max(...members.map((m) => m.updatedAt)),
+      ...(activity === undefined ? {} : { activity }),
     });
     for (const key of memberKeys) if (key !== shownKey) shownFor.set(key, shown);
     if (record.localId !== "") shownByLocal.set(record.localId, shown);

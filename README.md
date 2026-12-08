@@ -58,6 +58,47 @@ chat view and the bb terminal.
   - **Codex edit:** reverts the thread's history from that turn; Codex does not
     undo file changes.
   - Edit and fork are refused while a turn runs; wait for it or stop it.
+  - **Reading a chat:** runs of tool calls fold into one row ("19 tool calls ·
+    4 min"; live, naming the latest call, while the turn runs), the agent's
+    thinking folds into its own rows, and a "Thinking…" line shows while a
+    turn starts. Date separators, each finished turn's duration, and each
+    message's time on hover. Long messages fold until opened. AskUserQuestion
+    shows the questions with the answers given; a background subagent's
+    report sits inside the Agent call that started it. Codex chats also show
+    interrupted and failed turns, context compactions, viewed images, and
+    waits. Tool rows write paths inside the chat's folder relative to it.
+  - **Long Claude app chats:** the Claude app continues a long chat in new
+    session files after compactions. The chat view follows them back and
+    shows the whole conversation; messages from earlier files can be read and
+    copied, not edited or forked from, and their tool calls show without
+    input and output. Long chats stream: the view opens with the latest part,
+    loads older pages as you scroll up, and renders only what is near the
+    screen, so they stay light on phones.
+  - **Questions:** when Claude Code or Codex asks you questions during a
+    turn, they show as a form: pick a choice, several where allowed, or
+    "Other" to type your own answer; several questions come one at a time.
+    Questions that stay open after a turn show too: the Claude app's
+    next-step box, whose buttons send their reply as your message, and Codex
+    questions asked without waiting, answered or as the same form.
+  - **Message actions:** copy any message or reply, fork from a reply as from
+    your message; on touch screens a long press opens a message's actions.
+    "Jump to latest" returns to the end after scrolling up, and "Your
+    messages" in the header jumps to any of your messages.
+  - **Composer:** attach files with the paperclip or by pasting images, and
+    pick the model and effort for your next message in one picker: the
+    client's models one per line, the selected model's efforts in a row below. Images reach the model as images; other files are saved
+    and named by path in the message, for the agent to read. The controls
+    share one line with Send; on a phone the composer is one line until you
+    tap it.
+  - **Usage limits:** right-click (or long-press) the chat header to see the
+    client's plan limits as rings with the percent used and the reset time:
+    Claude Code's 5-hour and weekly windows, and whichever windows your Codex
+    plan has. Claude Code's figures come from an SDK call marked experimental.
+  - **Permissions:** the same menu switches the chat's permission mode.
+    Claude Code: Ask, Accept edits, Plan, Auto, Don't ask, Bypass (at once on
+    a running session; Bypass from the next message if a turn runs). Codex:
+    Read only, Workspace, Full access (from your next message). The chat's
+    current mode is read from its session and shown selected.
 - **bb terminal.** Runs the resume command in the chat's folder. On a thread
   page the terminal belongs to that thread (unless the thread runs on another
   machine) and opens in its side panel; elsewhere it is a host terminal shown
@@ -78,6 +119,24 @@ the first message. New chats start only in folders the list already shows.
 In "Chats without a project", the button opens the desktop app's new-chat
 screen without a folder, so the app makes the chat's folder as it does for
 its own chats. It is hidden on phones.
+
+## Running chats
+
+A chat whose agent is working shows a spinner before its title; a Claude Code
+chat waiting for your approval shows a bell. A folded project, client folder,
+fork list, "Side chats" folder, or "Show more" row shows how many chats below
+it are running or waiting.
+
+- **Claude Code**: read from the live-session records Claude Code keeps in
+  `<CLAUDE_CONFIG_DIR or ~/.claude>/sessions/<pid>.json` (`busy` → running,
+  `waiting` → waiting); records whose process has exited are ignored. These
+  records are internal to Claude Code and may change in a future version.
+- **Codex** records no live status, so a Codex chat counts as running while the
+  last turn in its rollout file has started but not finished and its newest
+  event is less than 10 minutes old. A turn silent for longer (a long tool
+  step, or an approval waiting in a Codex client) shows as not running until
+  Codex writes again, and a turn left open by a crashed Codex clears after the
+  same 10 minutes. Codex chats are never shown as waiting.
 
 ## Settings
 
@@ -121,12 +180,19 @@ its own chats. It is hidden on phones.
   `<CODEX_HOME or ~/.codex>/state_<n>.sqlite`, opened read-only (archived and
   subagent threads are skipped), and the first line of each rollout file for
   its fork origin.
+- Running status reads Claude Code's live-session records
+  (`<CLAUDE_CONFIG_DIR or ~/.claude>/sessions/*.json`: session id, process id,
+  status) and the last 256 KB of a Codex rollout file written in the last 10
+  minutes (turn start and end events and their times).
 - The chat view reads the open chat's full conversation: Claude Code through
   the Claude Agent SDK, Codex through `codex app-server`.
 - Sending, editing, and forking run your own `claude` (through the Claude Agent
   SDK) and `codex app-server`. They talk to Anthropic and OpenAI as those
   tools always do and write the results to their own stores.
 - Editing a Claude Code message restores files on disk (see above).
+- Files attached in the chat view are saved under `attachments/` in the plugin
+  data folder and kept there, since the agent may read them later in the
+  chat; images also go to the model inline (Claude Code) or by path (Codex).
 - The plugin writes `fork-origins.json` in its plugin data folder. It sends
   nothing anywhere else.
 
@@ -168,9 +234,11 @@ Entries (`src/`):
 - `chat-index.ts` — chat index: scan and watch the stores, project grouping, fork tree, fork cache.
 - `claude-store.ts` — Claude Code session files: metadata and fork origin.
 - `claude-desktop.ts` — Claude app chat records: one row per app chat, with the app's title.
+- `activity.ts` — running status: Claude Code's live-session records and Codex rollouts' last turn.
 - `codex-store.ts` — Codex thread index (`node:sqlite`) and rollout fork origins.
 - `scanned-chat.ts` — scanned-chat record and path helpers.
 - `launch.ts` — desktop app deep links (open a chat, new chat) and the folder check.
+- `attachments.ts` — saves files attached in the chat view for the agents.
 
 `src/chat/` — chat view drivers, run by the host entry:
 
@@ -182,7 +250,10 @@ Entries (`src/`):
 `src/app/` — the UI:
 
 - `chat-tree.tsx` — the chat list: filter, project / client / fork tree, row actions, New chat buttons, status line.
-- `chat-view.tsx` — the chat view and a new chat's view: conversation, composer, edit / fork, approvals, file links.
+- `chat-view.tsx` — the chat view and a new chat's view: state and events, edit / fork, approvals, file links, jump to latest, your messages.
+- `chat-items.tsx` — how entries read: messages with their actions, folded runs of work, thinking, dates, turn durations.
+- `composer.tsx` — the message box: attachments, model and effort.
+- `long-press.ts` — long press and right-click for actions, in the tree and the chat view.
 - `use-chats.ts` — app hooks: live listing (deltas over realtime), fold state, chat title, revealing a new chat.
 - `routes.ts` — Agent chats page path and sub-paths; opens a chat view or a new chat's view in the side panel.
 - `terminal-opening.ts` — shows a started bb terminal on the thread page or the Agent chats page.

@@ -4,12 +4,15 @@
 // through the Claude Agent SDK and `codex app-server` (chat/claude.ts,
 // chat/codex.ts), and opens a chat in its desktop app (host/launch.ts).
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
-import { ClaudeChat, startNewClaudeChat } from "./chat/claude";
-import { CodexChat, startNewCodexChat, stopCodexAppServer } from "./chat/codex";
+import { ClaudeChat, claudeModels, claudeQuota, startNewClaudeChat } from "./chat/claude";
+import { CodexChat, codexModels, codexQuota, startNewCodexChat, stopCodexAppServer } from "./chat/codex";
+import { homedir } from "node:os";
+import { saveAttachments } from "./host/attachments";
 import { ChatSession, setChatEmitter } from "./chat/hub";
 import { hostContract, hostSignals, type ChatClient } from "./shared/contract";
 import { chatKey, type HostContext } from "./host/scanned-chat";
-import { displayTitle, findChat, knownProjectFolder, scan, watchStores } from "./host/chat-index";
+import { displayTitle, findChat, knownProjectFolder, onChatFileChanged, onDesktopRecordsChanged, scan, watchStores } from "./host/chat-index";
+import { readDesktopChats } from "./host/claude-desktop";
 import { openInApp, openNewChatInApp, requireFolder } from "./host/launch";
 
 type ChatDriver = ClaudeChat | CodexChat;
@@ -47,13 +50,38 @@ function chatFor(client: ChatClient, id: string, context: HostContext): Promise<
   if (existing !== undefined) return existing.chat;
   const create = async (): Promise<ChatDriver> => {
     const session = new ChatSession(client, id);
-    return client === "claude"
-      ? new ClaudeChat(session, id, (await findChat(client, id, context.experimental_paths.dataDir)).cwd)
-      : new CodexChat(session, id);
+    if (client !== "claude") return new CodexChat(session, id);
+    const found = await findChat(client, id, context.experimental_paths.dataDir);
+    return new ClaudeChat(session, id, found.cwd, false, found.priorSessions ?? []);
   };
   // Registered before any await, so a concurrent call finds this entry.
   return register(key, create()).chat;
 }
+
+// A chat that works in another client (the Claude app, a terminal, the Codex app) writes to
+// its files, not through a driver here: open views reload when those files change. A turn
+// this host's own driver runs streams its entries already, so that one is left alone.
+onChatFileChanged((client, id) => {
+  const entry = chats.get(chatKey(client, id));
+  if (entry === undefined || entry.views === 0) return;
+  entry.chat.then(
+    (chat) => {
+      if (chat.session.status !== "running") chat.session.reset();
+    },
+    () => undefined,
+  );
+});
+// The Claude app continued an open chat in a new session file: its views switch to it.
+onDesktopRecordsChanged(() => {
+  const open = [...chats.entries()].filter(([key, entry]) => key.startsWith("claude:") && entry.views > 0);
+  if (open.length === 0) return;
+  void readDesktopChats([]).then((records) => {
+    for (const [key, entry] of open) {
+      const record = records.find((candidate) => chatKey("claude", candidate.current) !== key && candidate.priors.some((prior) => chatKey("claude", prior) === key));
+      if (record !== undefined) void entry.chat.then((chat) => chat.session.moved(record.current), () => undefined);
+    }
+  }, () => undefined);
+});
 
 /** Views attached to a chat's driver; null when the host holds no driver for it. */
 export function attachedViews(client: ChatClient, id: string): number | null {
@@ -100,10 +128,12 @@ export default experimental_defineHostEntry({
     new_in_app: async ({ client, cwd }) => ({
       message: await openNewChatInApp(client, cwd === null ? null : await newChatFolder(cwd)),
     }),
-    chat_new: async ({ client, cwd, text }, context) => {
+    chat_new: async ({ client, cwd, text, model, effort, attachments }, context) => {
       setChatEmitter((event) => context.experimental_emitSignal("chatEvent", event));
       const folder = await newChatFolder(cwd);
-      const created = client === "claude" ? await startNewClaudeChat(folder, text) : await startNewCodexChat(folder, text);
+      const options = await saveAttachments(context.experimental_paths.dataDir, attachments, { model, effort });
+      const created =
+        client === "claude" ? await startNewClaudeChat(folder, text, { options }) : await startNewCodexChat(folder, text, { options });
       // The new chat's view attaches to the driver that already runs its first turn.
       register(chatKey(client, created.id), Promise.resolve(created.chat));
       return { client, id: created.id };
@@ -120,11 +150,30 @@ export default experimental_defineHostEntry({
         (found) => found.cwd,
         () => null,
       );
-      return { items: await chat.history(), status: session.status, error: session.error, requests: session.requests(), seq, cwd };
+      const items = session.withLive(await chat.history());
+      const earlier = chat instanceof ClaudeChat ? chat.earlierSummary() : undefined;
+      return { items, status: session.status, error: session.error, requests: session.requests(), seq, cwd, ...(earlier === undefined ? {} : { earlier }) };
     },
-    chat_send: async ({ client, id, text }, context) => {
-      await (await chatFor(client, id, context)).send(text);
+    chat_earlier: async ({ client, id, end, limit }, context) => {
+      const chat = await chatFor(client, id, context);
+      return chat instanceof ClaudeChat ? chat.earlierPage(end, limit) : { start: 0, items: [] };
+    },
+    chat_send: async ({ client, id, text, model, effort, attachments }, context) => {
+      const chat = await chatFor(client, id, context);
+      await chat.send(text, await saveAttachments(context.experimental_paths.dataDir, attachments, { model, effort }));
       return {};
+    },
+    chat_permissions: async ({ client, id }, context) => (await chatFor(client, id, context)).permissions(),
+    chat_set_permissions: async ({ client, id, mode }, context) => {
+      const chat = await chatFor(client, id, context);
+      return chat instanceof ClaudeChat ? chat.setPermissionMode(mode) : chat.setPermissions(mode);
+    },
+    chat_quota: async ({ client }) => (client === "claude" ? claudeQuota() : codexQuota()),
+    chat_models: async ({ client, id }, context) => {
+      if (id !== undefined) return (await chatFor(client, id, context)).models();
+      // A new chat: the client's models, with its defaults.
+      const models = client === "claude" ? await claudeModels(homedir()) : await codexModels();
+      return { models: models.map((model) => ({ id: model.id, label: model.label, efforts: model.efforts, defaultEffort: model.defaultEffort })), model: null, effort: null };
     },
     chat_stop: async ({ client, id }, context) => {
       await (await chatFor(client, id, context)).stop();
@@ -147,7 +196,7 @@ export default experimental_defineHostEntry({
     chat_edit: async ({ client, id, messageId, text }, context) => {
       const chat = await chatFor(client, id, context);
       if (chat instanceof CodexChat) {
-        await chat.edit(await codexTurnOf(chat, messageId), text);
+        await chat.edit(await codexTurnOf(chat, messageId), text, messageId);
         return { client, id };
       }
       const result = await chat.edit(messageId, text);
@@ -160,9 +209,12 @@ export default experimental_defineHostEntry({
       const forked = chat instanceof ClaudeChat ? await chat.fork(messageId) : await chat.fork(await codexTurnOf(chat, messageId));
       return { client, id: forked };
     },
-    chat_answer: async ({ client, id, requestId, optionId }, context) => {
-      // Throws for an option the request does not offer.
-      (await chatFor(client, id, context)).session.answer(requestId, optionId);
+    chat_answer: async ({ client, id, requestId, optionId, answers }, context) => {
+      if ((optionId === undefined) === (answers === undefined)) throw new Error("Answer with an option or with answers to the questions");
+      const { session } = await chatFor(client, id, context);
+      // Throws for an option the request does not offer, or answers its questions do not take.
+      if (answers !== undefined) session.answerQuestions(requestId, answers);
+      else session.answer(requestId, optionId!);
       return {};
     },
   },

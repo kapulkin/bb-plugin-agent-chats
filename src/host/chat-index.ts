@@ -4,7 +4,8 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { PROJECTLESS_KEY, type ChatClient, type ListResult, type Project } from "../shared/contract";
+import { PROJECTLESS_KEY, type ChatActivity, type ChatClient, type ListResult, type Project } from "../shared/contract";
+import { claudeSessionsDir, CODEX_QUIET_MS, codexRolloutRunning, readClaudeActivity } from "./activity";
 import { chatKey, isInside, projectKey, type HostContext, type ScannedChat } from "./scanned-chat";
 import { applyDesktopChats, claudeDesktopRoots, isDesktopRecord, readDesktopChats, type DesktopChat } from "./claude-desktop";
 import { claudeForkCache, claudeProjectsDir, claudeSessionId, readClaudeChat, scanClaude } from "./claude-store";
@@ -213,6 +214,63 @@ function serialized<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
+// ---------------------------------------------------------------- activity
+
+/**
+ * The Codex rollout file the watch last reported for each thread, with when;
+ * kept while the thread could still be running. Codex splits a long thread
+ * into several files, `rollout-<time>-<thread id>[_<segment id>].jsonl`, and
+ * the index names only one of them, so the reported file is the one read.
+ */
+const codexTouched = new Map<string, { file: string; at: number }>();
+const ROLLOUT_NAME = /^rollout-[\dT-]+?-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f-]{36})?\.jsonl$/i;
+
+/** The thread id in a rollout file's name, or null for any other file. */
+export function rolloutThreadId(file: string): string | null {
+  return ROLLOUT_NAME.exec(path.basename(file))?.[1]?.toLowerCase() ?? null;
+}
+/** While any chat is at work, the listing is derived again this often, so a turn that ended unseen clears. */
+const ACTIVITY_RECHECK_MS = 30_000;
+let recheck: ReturnType<typeof setTimeout> | null = null;
+/** The watch's context, which the recheck signals through. */
+let signalContext: HostContext | null = null;
+
+/**
+ * The chats with an agent at work now, by chat key. A Codex chat is checked
+ * only when its index entry or its rollout changed within CODEX_QUIET_MS: the
+ * index is updated when a turn ends, the rollout while one runs.
+ */
+async function readActivity(now: number): Promise<Map<string, ChatActivity>> {
+  const active = new Map<string, ChatActivity>();
+  for (const [id, activity] of await readClaudeActivity()) active.set(chatKey("claude", id), activity);
+  for (const [id, touched] of codexTouched) if (now - touched.at >= CODEX_QUIET_MS) codexTouched.delete(id);
+  const checks: Promise<void>[] = [];
+  for (const chat of lastScan.values()) {
+    if (chat.client !== "codex") continue;
+    const { id } = chat;
+    const file = codexTouched.get(id.toLowerCase())?.file ?? (now - chat.updatedAt < CODEX_QUIET_MS ? chat.rollout : undefined);
+    if (file === undefined) continue;
+    checks.push(
+      codexRolloutRunning(file, now).then((running) => {
+        if (running) active.set(chatKey("codex", id), "running");
+      }),
+    );
+  }
+  await Promise.all(checks);
+  return active;
+}
+
+/** Ask the server to refresh the listing once more after ACTIVITY_RECHECK_MS. */
+function scheduleRecheck(client: ChatClient): void {
+  const context = signalContext;
+  if (recheck !== null || context === null) return;
+  recheck = setTimeout(() => {
+    recheck = null;
+    context.experimental_emitSignal("changed", { client }).catch(() => undefined);
+  }, ACTIVITY_RECHECK_MS);
+  recheck.unref?.();
+}
+
 // ---------------------------------------------------------------- listing
 
 /** A chat's title, or for an untitled fork its origin's title (never a derived one). */
@@ -235,7 +293,13 @@ export function displayTitle(stored: ScannedChat): string {
 export async function scan(includeBbChats: boolean, force: boolean, pluginDataDir: string): Promise<ListResult> {
   await serialized(() => refreshIndex(force, pluginDataDir));
   const warnings = [...new Set([...storeWarnings.claude, ...desktopWarnings, ...storeWarnings.codex])];
-  const merged = applyDesktopChats([...lastScan.values()], desktopChats);
+  const active = await readActivity(Date.now());
+  const indexed = [...lastScan.values()].map((chat) => {
+    const activity = active.get(chatKey(chat.client, chat.id));
+    return activity === undefined ? chat : { ...chat, activity };
+  });
+  if (active.size > 0) scheduleRecheck([...active.keys()].some((key) => key.startsWith("codex:")) ? "codex" : "claude");
+  const merged = applyDesktopChats(indexed, desktopChats);
   const byKey = new Map(merged.map((chat) => [chatKey(chat.client, chat.id), chat]));
   // Copies, titled from `merged`: a fork title never derives from another derived one.
   const all = merged.map((chat) =>
@@ -258,7 +322,14 @@ export async function scan(includeBbChats: boolean, force: boolean, pluginDataDi
       // The shared scratch group lists each app's scratch root, one per line, in a stable order.
       project.path = [...project.path.split("\n"), group.path].sort().join("\n");
     }
-    project.chats.push({ client: chat.client, id: chat.id, title: chat.title, updatedAt: chat.updatedAt, parentId: null });
+    project.chats.push({
+      client: chat.client,
+      id: chat.id,
+      title: chat.title,
+      updatedAt: chat.updatedAt,
+      parentId: null,
+      ...(chat.activity === undefined ? {} : { activity: chat.activity }),
+    });
     project.updatedAt = Math.max(project.updatedAt, chat.updatedAt);
   }
   for (const project of projects.values()) {
@@ -310,19 +381,48 @@ export async function findChat(client: ChatClient, id: string, pluginDataDir: st
     chat = lastScan.get(key);
   }
   if (chat === undefined) throw new Error(`No ${client} chat with id ${id}`);
-  return chat;
+  // A Claude app chat: the session files the app replaced hold its earlier history.
+  const record = client === "claude" ? desktopChats.find((desktop) => chatKey("claude", desktop.current) === key) : undefined;
+  return record === undefined || record.priors.length === 0 ? chat : { ...chat, priorSessions: record.priors };
 }
 
 // ---------------------------------------------------------------- watch
 
 /** A store write is reported once it has been quiet this long, or after the max wait. */
+/** Told about a chat whose session file (Claude Code) or rollout (Codex) changed. */
+type ChatFileListener = (client: ChatClient, id: string) => void;
+const chatFileListeners = new Set<ChatFileListener>();
+export function onChatFileChanged(listener: ChatFileListener): () => void {
+  chatFileListeners.add(listener);
+  return () => chatFileListeners.delete(listener);
+}
+/** Told when the Claude app's chat records change (a rename, or a chat continued in a new session file). */
+const desktopListeners = new Set<() => void>();
+export function onDesktopRecordsChanged(listener: () => void): () => void {
+  desktopListeners.add(listener);
+  return () => desktopListeners.delete(listener);
+}
+function tellChatFiles(client: ChatClient, root: string, paths: string[]): void {
+  if (chatFileListeners.size === 0) return;
+  const ids = new Set<string>();
+  for (const file of paths) {
+    const id = client === "codex" ? rolloutThreadId(file) : claudeSessionId(root, file);
+    if (id !== null) ids.add(id);
+  }
+  for (const id of ids) for (const listener of chatFileListeners) listener(client, id);
+}
+
 const WATCH_DEBOUNCE_MS = 2000;
 const WATCH_MAX_WAIT_MS = 10_000;
+/** Live-session records change when a turn starts or ends; reported sooner than chat files. */
+const SESSIONS_DEBOUNCE_MS = 500;
 
 /** Clients whose store this worker watches; a new worker starts with none. */
 const watching = new Set<ChatClient>();
 /** The Claude app record folders this worker watches. */
 const watchingDesktop = new Set<string>();
+/** Whether this worker watches Claude Code's live-session records. */
+let watchingSessions = false;
 
 /** Whether a changed path can change the chat list for that client. */
 function isChatChange(client: ChatClient, root: string, changed: string): boolean {
@@ -346,6 +446,7 @@ export async function watchStores(context: HostContext): Promise<ChatClient[]> {
     ["claude", claudeProjectsDir()],
     ["codex", codexHome()],
   ];
+  signalContext = context;
   let failure: unknown = null;
   for (const [client, root] of stores) {
     if (watching.has(client)) continue;
@@ -367,8 +468,15 @@ export async function watchStores(context: HostContext): Promise<ChatClient[]> {
           if (event.kind !== "changed") return;
           const relevant = event.changes.filter((change) => isChatChange(client, root, change.path));
           if (relevant.length === 0) return;
-          if (client === "codex") codexChanged = true;
-          else for (const change of relevant) pendingClaudeFiles.add(change.path);
+          if (client === "codex") {
+            codexChanged = true;
+            const now = Date.now();
+            for (const change of relevant) {
+              const thread = rolloutThreadId(change.path);
+              if (thread !== null) codexTouched.set(thread, { file: change.path, at: now });
+            }
+          } else for (const change of relevant) pendingClaudeFiles.add(change.path);
+          tellChatFiles(client, root, relevant.map((change) => change.path));
           return notify();
         },
       );
@@ -390,6 +498,7 @@ export async function watchStores(context: HostContext): Promise<ChatClient[]> {
         (event) => {
           if (event.kind === "changed" && !event.changes.some((change) => isDesktopRecord(root, change.path))) return;
           desktopChanged = true;
+          for (const listener of desktopListeners) listener();
           return context.experimental_emitSignal("changed", { client: "claude" }).catch(() => undefined);
         },
       );
@@ -399,6 +508,22 @@ export async function watchStores(context: HostContext): Promise<ChatClient[]> {
     }
     watchingDesktop.add(root);
     desktopChanged = true;
+  }
+  // Claude Code's live-session records: a session starts or ends a turn, or waits on the user.
+  const sessions = claudeSessionsDir();
+  if (!watchingSessions && (await stat(sessions).then((info) => info.isDirectory(), () => false))) {
+    try {
+      await context.experimental_watch(
+        { rootPath: sessions, debounceMs: SESSIONS_DEBOUNCE_MS, maxWaitMs: WATCH_MAX_WAIT_MS },
+        (event) => {
+          if (event.kind === "changed" && !event.changes.some((change) => change.path.endsWith(".json"))) return;
+          return context.experimental_emitSignal("changed", { client: "claude" }).catch(() => undefined);
+        },
+      );
+      watchingSessions = true;
+    } catch (error) {
+      failure ??= error;
+    }
   }
   if (failure !== null) throw failure;
   return [...watching];

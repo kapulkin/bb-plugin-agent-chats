@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { innerCommand, presentClaudeTool, presentCodexWebSearch, presentFileChange, presentNamedTool, resultText } from "./tools";
+import { innerCommand, presentClaudeTool, presentCodexWebSearch, presentFileChange, presentNamedTool, programName, relativePaths, resultText } from "./tools";
 
 describe("tool rows", () => {
   it("summarizes Codex web searches and keeps their links", () => {
@@ -32,5 +32,27 @@ describe("tool rows", () => {
   it("shows the text of MCP results instead of their JSON envelope", () => {
     expect(resultText({ content: [{ type: "text", text: "Done." }], structuredContent: null })).toBe("Done.");
     expect(resultText("plain")).toBe("plain");
+  });
+});
+
+describe("commands and paths", () => {
+  it("unwraps PowerShell run with a double-quoted script, and shows a program by its name", () => {
+    const pwsh = String.raw`"C:\Users\me\.cache\codex-runtimes\codex-primary-runtime\dependencies\native\powershell\pwsh.exe"`;
+    expect(innerCommand(`${pwsh} -Command "rg -n 'x' a.md"`)).toBe("rg -n 'x' a.md");
+    expect(innerCommand(`${pwsh} -Command 'Get-Content a.md'`)).toBe("Get-Content a.md");
+    expect(programName(String.raw`"C:\Program Files\nodejs\node.exe" build.js --watch`)).toBe("node build.js --watch");
+    expect(programName("/usr/local/bin/python3 -m pytest")).toBe("python3 -m pytest");
+    expect(programName("npm test")).toBe("npm test");
+  });
+
+  it("writes paths inside the chat folder relative to it, and keeps cd", () => {
+    const cwd = String.raw`C:\Users\me\repo`;
+    expect(relativePaths(String.raw`Read C:\Users\me\repo\src\a.ts`, cwd)).toBe(String.raw`Read src\a.ts`);
+    expect(relativePaths("Ran: cd /c/Users/me/repo/bundled && ls", cwd)).toBe("Ran: cd bundled && ls");
+    expect(relativePaths("Ran: cd /c/Users/me/repo; git status", cwd)).toBe("Ran: cd .; git status");
+    expect(relativePaths("Edited c:/users/me/repo/README.md", cwd)).toBe("Edited README.md");
+    expect(relativePaths(String.raw`Read C:\Users\me\repository\a.ts`, cwd)).toBe(String.raw`Read C:\Users\me\repository\a.ts`);
+    expect(relativePaths("Read /home/me/repo/src/a.ts", "/home/me/repo")).toBe("Read src/a.ts");
+    expect(relativePaths("Read /home/me/repo/src/a.ts", null)).toBe("Read /home/me/repo/src/a.ts");
   });
 });

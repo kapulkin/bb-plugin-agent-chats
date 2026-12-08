@@ -168,6 +168,7 @@ export async function scanCodex(warnings: string[]): Promise<ScannedChat[] | nul
         cwd: normalizeCwd(cwd),
         fromBb: row.originator === "bb",
         forkOf,
+        ...(typeof row.rollout_path === "string" && row.rollout_path !== "" ? { rollout: normalizeCwd(row.rollout_path) } : {}),
       });
     }
     return chats;
